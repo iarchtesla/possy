@@ -1,11 +1,10 @@
 [package]
-name = "rust-pass"
+name = "possy"
 version = "0.1.0"
 edition = "2021"
-description = "A secure local CLI password manager"
-authors = ["Your Name <your.email@example.com>"]
+description = "A secure local CLI password manager and TOTP authenticator"
+authors = ["possy contributors"]
 license = "GPL-3.0-only"
-repository = "https://github.com/yourusername/rust-pass"
 
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
@@ -13,10 +12,16 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-rand = { version = "0.8", features = ["std", "serde"] }
 base64 = "0.21"
-arboard = "3.7"
 anyhow = "1.0"
-thiserror = "1.0"
-dirs = "5.0"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
 dialoguer = "0.11"
+rpassword = "7"
+zeroize = { version = "1.8", features = ["derive"] }
+getrandom = "0.2"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
