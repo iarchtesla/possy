@@ -418,3 +418,14 @@ fn clipboard_wayland_receives_secret_on_stdin_not_arguments() {
     let process_args = fs::read_to_string(args).unwrap_or_default();
     assert!(!process_args.contains(SECRET));
 }
+
+#[test]
+fn interactive_mode_rejects_non_tty_stdin_without_prompting() {
+    let (_directory, vault) = initialized();
+    let output = run(&vault, &[], "");
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let message = rendered(&output);
+    assert!(message.contains("requires a terminal"), "{message}");
+    assert!(!message.contains("Enter master password"), "{message}");
+}

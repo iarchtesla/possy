@@ -17,11 +17,11 @@ anyhow = "1.0"
 hmac = "0.12"
 sha1 = "0.10"
 sha2 = "0.10"
-dialoguer = "0.11"
 rpassword = "7"
 zeroize = { version = "1.8", features = ["derive"] }
 getrandom = "0.2"
 libc = "0.2"
+unicode-width = "0.2"
 
 [dev-dependencies]
 tempfile = "3"

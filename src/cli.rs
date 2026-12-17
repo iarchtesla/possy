@@ -111,7 +111,7 @@ pub fn run() -> Result<()> {
     };
     let vault_path = vault::resolve_vault_path(cli.vault_path.as_deref())?;
     let Some(command) = cli.command else {
-        return interactive::run(&vault_path);
+        return crate::tui::run(&vault_path);
     };
 
     match command {
