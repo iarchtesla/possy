@@ -30,5 +30,5 @@ possy otp-list
 possy otp-remove <service>
 
 possy migrate-legacy [source]
-possy                 # interactive mode when no subcommand is given
+possy                 # full-screen interactive TUI when no subcommand is given
 ```

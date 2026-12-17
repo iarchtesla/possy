@@ -6,6 +6,7 @@ mod clipboard;
 mod crypto;
 mod interactive;
 mod totp;
+mod tui;
 mod vault;
 
 fn main() {
