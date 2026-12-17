@@ -2,7 +2,7 @@
 // Copyright (C) 2026 possy contributors
 
 use crate::interactive::{self, prompt_master_password};
-use crate::totp::{self, TotpConfig, TotpEntry};
+use crate::totp::{self, TotpEntry};
 use crate::vault::{self, Credential, VaultGuard};
 use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
@@ -182,12 +182,22 @@ fn add_credential(
     } else {
         interactive::prompt_password("Enter password: ")?
     };
-    session.vault.credentials.push(Credential {
+    let credential = Credential {
         service: service.to_string(),
         username: username.to_string(),
         password: password_value.as_str().to_string(),
-    });
-    session.save()?;
+    };
+    session.mutate(|vault| {
+        if vault
+            .credentials
+            .iter()
+            .any(|existing| existing.service == service)
+        {
+            return Err(anyhow!("Service '{service}' already exists"));
+        }
+        vault.credentials.push(credential);
+        Ok(())
+    })?;
     println!("Credential added for service: {service}");
     Ok(())
 }
@@ -231,14 +241,15 @@ fn delete_credential(vault_path: &std::path::Path, service: &str) -> Result<()> 
     let master_password = prompt_master_password()?;
     let mut session = VaultGuard::open(vault_path, master_password.as_str())?;
     drop(master_password);
-    let index = session
-        .vault
-        .credentials
-        .iter()
-        .position(|credential| credential.service == service)
-        .ok_or_else(|| anyhow!("Service '{service}' not found"))?;
-    session.vault.credentials.remove(index);
-    session.save()?;
+    session.mutate(|vault| {
+        let index = vault
+            .credentials
+            .iter()
+            .position(|credential| credential.service == service)
+            .ok_or_else(|| anyhow!("Service '{service}' not found"))?;
+        vault.credentials.remove(index);
+        Ok(())
+    })?;
     println!("Credential deleted for service: {service}");
     Ok(())
 }
@@ -266,7 +277,7 @@ fn add_totp_entry(
     if let Some(uri) = &uri {
         totp::parse_otpauth_uri(uri.as_str())?;
     } else if let Some(secret) = &secret {
-        parse_secret_or_uri(secret.as_str())?;
+        totp::parse_secret_or_uri(secret.as_str())?;
     }
     let master_password = prompt_master_password()?;
     let mut session = VaultGuard::open(vault_path, master_password.as_str())?;
@@ -283,11 +294,10 @@ fn add_totp_entry(
     let mut config = if let Some(uri) = uri {
         totp::parse_otpauth_uri(uri.as_str())?
     } else if let Some(secret) = secret {
-        parse_secret_or_uri(secret.as_str())?
+        totp::parse_secret_or_uri(secret.as_str())?
     } else {
         let input = interactive::prompt_password("Enter TOTP secret (Base32) or otpauth URI: ")?;
-        let input = input.as_str().trim();
-        parse_secret_or_uri(input)?
+        totp::parse_secret_or_uri(input.as_str())?
     };
     if let Some(digits) = digits {
         config.digits = digits;
@@ -300,7 +310,7 @@ fn add_totp_entry(
     }
     config.validate()?;
 
-    session.vault.totps.push(TotpEntry {
+    let entry = TotpEntry {
         service: service.to_string(),
         digits: config.digits,
         period: config.period,
@@ -308,22 +318,21 @@ fn add_totp_entry(
         issuer: config.issuer.clone(),
         account: config.account.clone(),
         secret: config.secret.clone(),
-    });
-    session.save()?;
+    };
+    drop(config);
+    session.mutate(|vault| {
+        if vault
+            .totps
+            .iter()
+            .any(|existing| existing.service == service)
+        {
+            return Err(anyhow!("TOTP already configured for service '{service}'"));
+        }
+        vault.totps.push(entry);
+        Ok(())
+    })?;
     println!("TOTP added for '{service}'.");
     Ok(())
-}
-
-fn parse_secret_or_uri(input: &str) -> Result<TotpConfig> {
-    let trimmed = input.trim();
-    if trimmed.starts_with("otpauth://") {
-        totp::parse_otpauth_uri(trimmed)
-    } else {
-        let secret = totp::decode_base32(trimmed)?;
-        let config = TotpConfig::new(secret);
-        config.validate()?;
-        Ok(config)
-    }
 }
 
 fn get_totp_code(vault_path: &std::path::Path, service: &str, copy: bool) -> Result<()> {
@@ -336,12 +345,7 @@ fn get_totp_code(vault_path: &std::path::Path, service: &str, copy: bool) -> Res
         .iter()
         .find(|entry| entry.service == service)
         .ok_or_else(|| anyhow!("No TOTP configured for service '{service}'"))?;
-    let mut config = TotpConfig::new(entry.secret.clone());
-    config.digits = entry.digits;
-    config.period = entry.period;
-    config.algorithm = entry.algorithm;
-    config.issuer = entry.issuer.clone();
-    config.account = entry.account.clone();
+    let config = entry.config();
     let now = totp::current_timestamp()?;
     let code = totp::totp_at(&config, now)?;
     let remaining = totp::remaining_seconds(config.period, now)?;
@@ -385,14 +389,15 @@ fn remove_totp(vault_path: &std::path::Path, service: &str) -> Result<()> {
     let master_password = prompt_master_password()?;
     let mut session = VaultGuard::open(vault_path, master_password.as_str())?;
     drop(master_password);
-    let index = session
-        .vault
-        .totps
-        .iter()
-        .position(|entry| entry.service == service)
-        .ok_or_else(|| anyhow!("No TOTP configured for service '{service}'"))?;
-    session.vault.totps.remove(index);
-    session.save()?;
+    session.mutate(|vault| {
+        let index = vault
+            .totps
+            .iter()
+            .position(|entry| entry.service == service)
+            .ok_or_else(|| anyhow!("No TOTP configured for service '{service}'"))?;
+        vault.totps.remove(index);
+        Ok(())
+    })?;
     println!("TOTP removed for '{service}'.");
     Ok(())
 }
