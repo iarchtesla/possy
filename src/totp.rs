@@ -162,6 +162,17 @@ impl TotpEntry {
         validate_digits(self.digits)?;
         validate_period(self.period)
     }
+
+    pub fn config(&self) -> TotpConfig {
+        TotpConfig {
+            secret: self.secret.clone(),
+            digits: self.digits,
+            period: self.period,
+            algorithm: self.algorithm,
+            issuer: self.issuer.clone(),
+            account: self.account.clone(),
+        }
+    }
 }
 
 impl Drop for TotpEntry {
@@ -353,6 +364,18 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
 
     config.validate()?;
     Ok(config)
+}
+
+pub fn parse_secret_or_uri(input: &str) -> Result<TotpConfig> {
+    let trimmed = input.trim();
+    if trimmed.starts_with("otpauth://") {
+        parse_otpauth_uri(trimmed)
+    } else {
+        let secret = decode_base32(trimmed)?;
+        let config = TotpConfig::new(secret);
+        config.validate()?;
+        Ok(config)
+    }
 }
 
 #[cfg(test)]

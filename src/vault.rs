@@ -95,7 +95,6 @@ pub struct VaultGuard {
     pub vault: Vault,
     pub key_material: VaultKey,
     pub path: PathBuf,
-    _lock: FileLock,
 }
 
 impl VaultGuard {
@@ -122,14 +121,35 @@ impl VaultGuard {
             vault,
             key_material,
             path: path.to_path_buf(),
-            _lock,
         })
     }
 
-    pub fn save(&mut self) -> Result<()> {
-        self.vault.validate()?;
-        let bytes = encrypt_vault(&self.vault, &self.key_material)?;
-        atomic_write(&self.path, &bytes, true)
+    pub fn refresh(&mut self) -> Result<()> {
+        let _lock = FileLock::acquire(&self.path)?;
+        let vault = self.read_current()?;
+        self.vault = vault;
+        Ok(())
+    }
+
+    pub fn mutate<F>(&mut self, update: F) -> Result<()>
+    where
+        F: FnOnce(&mut Vault) -> Result<()>,
+    {
+        let _lock = FileLock::acquire(&self.path)?;
+        let mut vault = self.read_current()?;
+        update(&mut vault)?;
+        vault.validate()?;
+        let bytes = encrypt_vault(&vault, &self.key_material)?;
+        atomic_write(&self.path, &bytes, true)?;
+        self.vault = vault;
+        Ok(())
+    }
+
+    fn read_current(&self) -> Result<Vault> {
+        check_private_file(&self.path)?;
+        let raw =
+            fs::read(&self.path).with_context(|| format!("read vault {}", self.path.display()))?;
+        decrypt_vault_with_key(&raw, &self.key_material)
     }
 }
 
@@ -320,14 +340,51 @@ fn legacy_salt(raw: &[u8]) -> Result<[u8; SALT_LEN]> {
         .map_err(|_| anyhow!("invalid legacy vault salt length"))
 }
 
+fn decrypt_vault_with_key(raw: &[u8], key_material: &VaultKey) -> Result<Vault> {
+    if raw.first() == Some(&b'P') || raw.starts_with(MAGIC) {
+        let header = read_header(raw)?;
+        if raw.len() < HEADER_LEN + GCM_TAG_LEN {
+            return Err(anyhow!("truncated encrypted vault"));
+        }
+        if header.salt != key_material.salt || header.kdf != key_material.kdf {
+            return Err(incorrect_password_or_corrupted());
+        }
+        let aad = &raw[..HEADER_LEN];
+        let ciphertext = &raw[HEADER_LEN..];
+        let plaintext = crypto::decrypt(&key_material.key, &header.nonce, aad, ciphertext)
+            .map_err(|_| incorrect_password_or_corrupted())?;
+        let vault: Vault = serde_json::from_slice(plaintext.as_slice())
+            .map_err(|_| incorrect_password_or_corrupted())?;
+        vault
+            .validate()
+            .map_err(|_| incorrect_password_or_corrupted())?;
+        return Ok(vault);
+    }
+    let first = raw
+        .iter()
+        .find(|b| !b.is_ascii_whitespace())
+        .ok_or_else(|| anyhow!("empty vault"))?;
+    if *first != b'{' {
+        return Err(anyhow!("unrecognized vault format"));
+    }
+    if legacy_salt(raw)? != key_material.salt {
+        return Err(incorrect_password_or_corrupted());
+    }
+    decrypt_legacy_vault(legacy_json(raw)?, &key_material.key)
+}
+
 fn read_legacy_vault(raw: &[u8], master_password: &str) -> Result<Vault> {
     let legacy = legacy_json(raw)?;
     let salt = legacy_salt(raw)?;
     let key = crypto::derive_key(master_password, &salt, LEGACY_KDF)?;
+    decrypt_legacy_vault(legacy, &key)
+}
+
+fn decrypt_legacy_vault(legacy: LegacyVault, key: &[u8; KEY_LEN]) -> Result<Vault> {
     let mut authenticated = false;
     let mut credentials = Vec::with_capacity(legacy.credentials.len());
     for credential in legacy.credentials {
-        let password = legacy_decrypt_string(&key, &credential.encrypted_password)
+        let password = legacy_decrypt_string(key, &credential.encrypted_password)
             .map_err(|_| incorrect_password_or_corrupted())?;
         authenticated = true;
         credentials.push(Credential {
@@ -338,7 +395,7 @@ fn read_legacy_vault(raw: &[u8], master_password: &str) -> Result<Vault> {
     }
     let mut totps = Vec::with_capacity(legacy.totps.len());
     for entry in legacy.totps {
-        let secret = legacy_decrypt(&key, &entry.encrypted_secret)
+        let secret = legacy_decrypt(key, &entry.encrypted_secret)
             .map_err(|_| incorrect_password_or_corrupted())?;
         authenticated = true;
         let converted = TotpEntry {
