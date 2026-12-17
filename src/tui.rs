@@ -390,7 +390,6 @@ enum Style {
     Header,
     Danger,
     Success,
-    TabActive,
     TabInactive,
 }
 
@@ -405,7 +404,6 @@ impl Style {
             Style::Header => "\x1b[1;97;44m",
             Style::Danger => "\x1b[31m",
             Style::Success => "\x1b[32m",
-            Style::TabActive => "\x1b[1;30;46m",
             Style::TabInactive => "\x1b[2;37m",
         }
     }
@@ -582,6 +580,20 @@ impl Section {
             Section::Authenticator => "Authenticator",
         }
     }
+
+    fn other(self) -> Self {
+        match self {
+            Section::Passwords => Section::Authenticator,
+            Section::Authenticator => Section::Passwords,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Hub,
+    List,
+    Detail,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -639,6 +651,7 @@ struct PendingCredential {
 
 struct App {
     session: VaultGuard,
+    view: View,
     section: Section,
     selected: usize,
     filter: Zeroizing<String>,
@@ -716,6 +729,7 @@ impl App {
     fn new(session: VaultGuard) -> Self {
         Self {
             session,
+            view: View::Hub,
             section: Section::Passwords,
             selected: 0,
             filter: Zeroizing::new(String::new()),
@@ -742,10 +756,7 @@ impl App {
                 dirty = true;
             }
             if last_refresh.elapsed() >= REFRESH_INTERVAL {
-                if let Err(error) = self.session.refresh() {
-                    self.set_status(format!("Vault refresh failed: {error}"), StatusKind::Error);
-                }
-                self.ensure_selection();
+                self.refresh_from_disk();
                 last_refresh = Instant::now();
                 dirty = true;
             }
@@ -764,6 +775,26 @@ impl App {
                 }
             }
         }
+    }
+
+    fn refresh_from_disk(&mut self) {
+        let selected_before = if self.view == View::Detail {
+            self.selected_service()
+        } else {
+            None
+        };
+        let refresh_error = self.session.refresh().err();
+        if self.view == View::Detail
+            && (selected_before.is_none() || selected_before != self.selected_service())
+        {
+            self.view = View::List;
+            self.reveal = false;
+            self.set_status("Selected entry is no longer available.", StatusKind::Error);
+        }
+        if let Some(error) = refresh_error {
+            self.set_status(format!("Vault refresh failed: {error}"), StatusKind::Error);
+        }
+        self.ensure_selection();
     }
 
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -907,12 +938,76 @@ impl App {
         self.filter_editing = false;
     }
 
-    fn toggle_section(&mut self) {
-        let next = match self.section {
-            Section::Passwords => Section::Authenticator,
-            Section::Authenticator => Section::Passwords,
-        };
+    fn open_section(&mut self, section: Section) {
+        if self.section != section {
+            self.switch_section(section);
+        } else {
+            self.reveal = false;
+            self.filter_editing = false;
+        }
+        self.view = View::List;
+        self.ensure_selection();
+    }
+
+    fn toggle_hub_selection(&mut self) {
+        let next = self.section.other();
         self.switch_section(next);
+    }
+
+    fn toggle_workspace_section(&mut self) {
+        let next = self.section.other();
+        self.switch_section(next);
+        self.view = View::List;
+        self.ensure_selection();
+    }
+
+    fn open_detail(&mut self) {
+        if self.selected_actual_index().is_some() {
+            self.reveal = false;
+            self.filter_editing = false;
+            self.view = View::Detail;
+            return;
+        }
+        let message = match self.section {
+            Section::Passwords => "No credential selected.",
+            Section::Authenticator => "No TOTP entry selected.",
+        };
+        self.set_status(message, StatusKind::Error);
+    }
+
+    fn go_back(&mut self) {
+        match self.view {
+            View::Hub => {}
+            View::Detail => {
+                self.reveal = false;
+                self.view = View::List;
+            }
+            View::List => {
+                if self.filter.is_empty() {
+                    self.reveal = false;
+                    self.filter_editing = false;
+                    self.status = None;
+                    self.view = View::Hub;
+                } else {
+                    self.filter.clear();
+                    self.selected = 0;
+                    self.reveal = false;
+                    self.set_status("Filter cleared.", StatusKind::Info);
+                }
+            }
+        }
+    }
+
+    fn reveal_from_list(&mut self) {
+        if self.section != Section::Passwords {
+            return;
+        }
+        if self.selected_actual_index().is_some() {
+            self.view = View::Detail;
+            self.reveal = true;
+        } else {
+            self.set_status("No credential selected.", StatusKind::Error);
+        }
     }
 
     fn handle_key(&mut self, key: Key) -> bool {
@@ -968,11 +1063,65 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: Key) -> bool {
+        if matches!(key, Key::Char('q') | Key::Char('Q')) {
+            return false;
+        }
+        match self.view {
+            View::Hub => self.handle_hub_key(key),
+            View::List => self.handle_list_key(key),
+            View::Detail => self.handle_detail_key(key),
+        }
+        true
+    }
+
+    fn handle_hub_key(&mut self, key: Key) {
         match key {
-            Key::Char('q') | Key::Char('Q') => return false,
-            Key::Tab | Key::BackTab | Key::Left | Key::Right => self.toggle_section(),
-            Key::Char('1') => self.switch_section(Section::Passwords),
-            Key::Char('2') => self.switch_section(Section::Authenticator),
+            Key::Up
+            | Key::Down
+            | Key::Left
+            | Key::Right
+            | Key::Tab
+            | Key::BackTab
+            | Key::Char('k')
+            | Key::Char('j') => self.toggle_hub_selection(),
+            Key::Enter => self.open_section(self.section),
+            Key::Char('1') => self.open_section(Section::Passwords),
+            Key::Char('2') => self.open_section(Section::Authenticator),
+            _ => {}
+        }
+    }
+
+    fn handle_list_key(&mut self, key: Key) {
+        match key {
+            Key::Enter => self.open_detail(),
+            Key::Tab | Key::BackTab | Key::Left | Key::Right => self.toggle_workspace_section(),
+            Key::Char('1') => self.open_section(Section::Passwords),
+            Key::Char('2') => self.open_section(Section::Authenticator),
+            Key::Up | Key::Char('k') => self.move_selection(-1),
+            Key::Down | Key::Char('j') => self.move_selection(1),
+            Key::PageUp => self.move_page(false),
+            Key::PageDown => self.move_page(true),
+            Key::Home => self.move_to(false),
+            Key::End => self.move_to(true),
+            Key::Char('a') => self.open_add(),
+            Key::Char('c') => self.copy_selected(),
+            Key::Char('r') => self.reveal_from_list(),
+            Key::Char('d') => self.request_delete(),
+            Key::Char('/') => {
+                self.filter_editing = true;
+                self.reveal = false;
+                self.selected = 0;
+            }
+            Key::Esc => self.go_back(),
+            _ => {}
+        }
+    }
+
+    fn handle_detail_key(&mut self, key: Key) {
+        match key {
+            Key::Tab | Key::BackTab | Key::Left | Key::Right => self.toggle_workspace_section(),
+            Key::Char('1') => self.open_section(Section::Passwords),
+            Key::Char('2') => self.open_section(Section::Authenticator),
             Key::Up | Key::Char('k') => self.move_selection(-1),
             Key::Down | Key::Char('j') => self.move_selection(1),
             Key::PageUp => self.move_page(false),
@@ -984,23 +1133,14 @@ impl App {
             Key::Char('r') => self.toggle_reveal(),
             Key::Char('d') => self.request_delete(),
             Key::Char('/') => {
-                self.filter_editing = true;
                 self.reveal = false;
+                self.filter_editing = true;
                 self.selected = 0;
+                self.view = View::List;
             }
-            Key::Esc => {
-                if !self.filter.is_empty() {
-                    self.filter.clear();
-                    self.selected = 0;
-                    self.reveal = false;
-                    self.set_status("Filter cleared.", StatusKind::Info);
-                } else if self.reveal {
-                    self.reveal = false;
-                }
-            }
+            Key::Esc => self.go_back(),
             _ => {}
         }
-        true
     }
 
     fn handle_modal_key(&mut self, modal: Modal, key: Key) {
@@ -1204,6 +1344,7 @@ impl App {
                         self.filter_editing = false;
                         self.reveal = false;
                         self.select_service(service.as_str());
+                        self.view = View::Detail;
                         self.set_status(
                             format!("TOTP added for '{}'.", service.as_str()),
                             StatusKind::Success,
@@ -1247,6 +1388,7 @@ impl App {
                 self.filter_editing = false;
                 self.reveal = false;
                 self.select_service(&service);
+                self.view = View::Detail;
                 let message = if generated {
                     format!("Generated password saved for '{service}' (press c to copy).")
                 } else {
@@ -1339,6 +1481,9 @@ impl App {
         match result {
             Ok(()) => {
                 self.reveal = false;
+                if self.view == View::Detail {
+                    self.view = View::List;
+                }
                 self.ensure_selection();
                 let message = match kind {
                     Section::Passwords => format!("Credential deleted for '{service}'."),
@@ -1417,66 +1562,89 @@ impl App {
             return;
         }
         canvas.fill_rect(0, 0, width, height, Style::Normal);
+        if self.view == View::Hub {
+            self.draw_hub(canvas);
+        } else {
+            self.draw_workspace(canvas);
+        }
+        self.draw_modal(canvas);
+    }
+
+    fn draw_hub(&self, canvas: &mut Canvas) {
+        let width = canvas.width;
+        let center_y = canvas.height / 2;
+        put_centered(
+            canvas,
+            center_y.saturating_sub(3),
+            "possy",
+            Style::Bold,
+            width,
+        );
+        for (offset, section) in [Section::Passwords, Section::Authenticator]
+            .into_iter()
+            .enumerate()
+        {
+            let selected = self.section == section;
+            let label = if selected {
+                format!("> {} <", section.label())
+            } else {
+                format!("  {}  ", section.label())
+            };
+            let style = if selected {
+                Style::Selected
+            } else {
+                Style::Normal
+            };
+            put_centered(
+                canvas,
+                center_y.saturating_sub(1).saturating_add(offset),
+                &label,
+                style,
+                width,
+            );
+        }
+        let hint_row = center_y
+            .saturating_add(3)
+            .min(canvas.height.saturating_sub(1));
+        put_centered(
+            canvas,
+            hint_row,
+            "Up/Down choose  Enter open  q quit",
+            Style::Dim,
+            width,
+        );
+    }
+
+    fn draw_workspace(&self, canvas: &mut Canvas) {
+        let width = canvas.width;
+        let height = canvas.height;
         canvas.fill_rect(0, 0, width, 1, Style::Header);
+        let view_label = match self.view {
+            View::List => "List",
+            View::Detail => "Details",
+            View::Hub => "Home",
+        };
         let header = format!(
-            " possy | vault: unlocked | view: {} | Tab switch  a add  c copy  d delete  / filter  q lock & quit",
-            self.section.label()
+            " possy | vault: unlocked | {} | {}",
+            self.section.label(),
+            view_label
         );
         canvas.put(0, 0, &header, Style::Header, width);
-        canvas.fill_rect(0, 1, width, 1, Style::Normal);
-        let tabs = [
-            (Section::Passwords, " Password Manager "),
-            (Section::Authenticator, " Authenticator "),
-        ];
-        let mut tab_x = 0_usize;
-        for (section, label) in tabs {
-            let style = if self.section == section {
-                Style::TabActive
-            } else {
-                Style::TabInactive
-            };
-            let tab_width = label.len();
-            if tab_x.saturating_add(tab_width) > width {
-                break;
-            }
-            canvas.fill_rect(tab_x, 1, tab_width, 1, style);
-            canvas.put(tab_x, 1, label, style, tab_width);
-            tab_x = tab_x.saturating_add(tab_width).saturating_add(1);
-        }
-        let counts = format!(
-            "{} credentials  {} TOTP ",
-            self.session.vault.credentials.len(),
-            self.session.vault.totps.len()
-        );
-        let counts_width = counts.len();
-        if width > tab_x.saturating_add(counts_width).saturating_add(1) {
-            let counts_x = width.saturating_sub(counts_width).saturating_sub(1);
-            canvas.put(counts_x, 1, &counts, Style::Dim, counts_width);
-        }
         let separator = "-".repeat(width);
-        canvas.put(0, 2, &separator, Style::Dim, width);
-        let body_top = 3;
+        canvas.put(0, 1, &separator, Style::Dim, width);
+        let body_top = 2;
         let body_bottom = height.saturating_sub(2);
-        if body_bottom <= body_top {
-            return;
-        }
-        let body_height = body_bottom - body_top;
-        let left_width = ((width * 35) / 100)
-            .clamp(16, 40)
-            .min(width.saturating_sub(20));
-        for row in body_top..body_bottom {
-            canvas.put(left_width, row, "|", Style::Dim, 1);
-        }
-        self.draw_list(canvas, 0, body_top, left_width, body_height);
-        let right_x = left_width.saturating_add(2);
-        if right_x < width {
-            self.draw_details(
-                canvas,
-                right_x,
-                body_top,
-                width.saturating_sub(right_x),
-                body_height,
-            );
+        if body_bottom > body_top {
+            let body_height = body_bottom - body_top;
+            match self.view {
+                View::List => {
+                    self.draw_list(canvas, 1, body_top, width.saturating_sub(2), body_height)
+                }
+                View::Detail => {
+                    self.draw_details(canvas, 1, body_top, width.saturating_sub(2), body_height)
+                }
+                View::Hub => {}
+            }
         }
         let status_row = height.saturating_sub(2);
         canvas.fill_rect(0, status_row, width, 1, Style::Normal);
@@ -1488,24 +1656,37 @@ impl App {
                 status.kind.style(),
                 width.saturating_sub(2),
             );
-        } else {
-            canvas.put(1, status_row, "Ready.", Style::Dim, width.saturating_sub(2));
         }
         let footer_row = height.saturating_sub(1);
         canvas.fill_rect(0, footer_row, width, 1, Style::TabInactive);
-        let hints = if self.filter_editing {
-            "Type to filter | Enter apply | Esc clear | Ctrl+C lock & quit"
-        } else {
-            "Up/Down or j/k move | Tab/1/2 switch | a add | c copy | r reveal | d delete | / filter | q lock & quit"
-        };
         canvas.put(
             1,
             footer_row,
-            hints,
+            self.footer_hints(),
             Style::TabInactive,
             width.saturating_sub(2),
         );
-        self.draw_modal(canvas);
+    }
+
+    fn footer_hints(&self) -> &'static str {
+        if self.filter_editing {
+            return "Type to filter | Enter apply | Esc clear | Ctrl+C lock & quit";
+        }
+        match (self.view, self.section) {
+            (View::List, Section::Passwords) => {
+                "Enter open | a add | c copy | r reveal | d delete | / filter | Tab switch | Esc back | q quit"
+            }
+            (View::List, Section::Authenticator) => {
+                "Enter open | a add | c copy code | d remove | / filter | Tab switch | Esc back | q quit"
+            }
+            (View::Detail, Section::Passwords) => {
+                "r reveal/hide | c copy | d delete | / filter | Tab switch | Esc back | q lock & quit"
+            }
+            (View::Detail, Section::Authenticator) => {
+                "c copy code | d remove | / filter | Tab switch | Esc back | q lock & quit"
+            }
+            (View::Hub, _) => "Up/Down choose | Enter open | q lock & quit",
+        }
     }
 
     fn draw_list(&self, canvas: &mut Canvas, x: usize, y: usize, width: usize, height: usize) {
@@ -1585,31 +1766,17 @@ impl App {
                     None => continue,
                 },
             };
+            let line = if secondary.is_empty() {
+                label
+            } else {
+                format!("{label} ({secondary})")
+            };
             let label_style = if selected {
                 Style::Selected
             } else {
                 Style::Bold
             };
-            let used = canvas.put(content_x, row_y, &label, label_style, available);
-            if !secondary.is_empty() && used < available {
-                let secondary_x = content_x + used + 1;
-                let secondary_width = available.saturating_sub(used + 1);
-                if secondary_width > 0 {
-                    let secondary_style = if selected {
-                        Style::Selected
-                    } else {
-                        Style::Dim
-                    };
-                    let secondary_text = format!("({secondary})");
-                    canvas.put(
-                        secondary_x,
-                        row_y,
-                        &secondary_text,
-                        secondary_style,
-                        secondary_width,
-                    );
-                }
-            }
+            canvas.put(content_x, row_y, &line, label_style, available);
         }
     }
 
@@ -1961,6 +2128,12 @@ impl App {
     }
 }
 
+fn put_centered(canvas: &mut Canvas, row: usize, text: &str, style: Style, width: usize) {
+    let text_width: usize = text.chars().filter_map(UnicodeWidthChar::width).sum();
+    let x = width.saturating_sub(text_width) / 2;
+    canvas.put(x, row, text, style, width.saturating_sub(x));
+}
+
 fn draw_field(
     canvas: &mut Canvas,
     x: usize,
@@ -2013,6 +2186,68 @@ fn display_input(buffer: &str, secret: bool, max_columns: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_app() -> App {
+        let key_material = crate::vault::VaultKey {
+            key: Zeroizing::new([0_u8; crate::crypto::KEY_LEN]),
+            salt: [0_u8; crate::crypto::SALT_LEN],
+            kdf: crate::crypto::KdfParams::default(),
+        };
+        App::new(VaultGuard {
+            vault: crate::vault::Vault::default(),
+            key_material,
+            path: std::path::PathBuf::from("test-vault"),
+        })
+    }
+
+    #[test]
+    fn hub_list_and_detail_keep_passwords_hidden_by_default() {
+        let mut app = test_app();
+        app.session.vault.credentials.push(Credential {
+            service: "github".to_string(),
+            username: "alice".to_string(),
+            password: "SecretPass-123!".to_string(),
+        });
+
+        let hub = app.render_frame(80, 24);
+        assert!(hub.contains("Password Manager"), "{hub}");
+        assert!(hub.contains("Authenticator"), "{hub}");
+        assert!(!hub.contains("vault: unlocked"), "{hub}");
+        assert!(!hub.contains("github"), "{hub}");
+
+        app.handle_key(Key::Enter);
+        assert_eq!(app.view, View::List);
+        let list = app.render_frame(80, 24);
+        assert!(list.contains("github (alice)"), "{list}");
+        assert!(!list.contains("SecretPass-123!"), "{list}");
+        assert!(!list.contains("Username:"), "{list}");
+
+        app.handle_key(Key::Enter);
+        assert_eq!(app.view, View::Detail);
+        let hidden = app.render_frame(80, 24);
+        assert!(hidden.contains("******** (hidden)"), "{hidden}");
+        assert!(!hidden.contains("SecretPass-123!"), "{hidden}");
+
+        app.handle_key(Key::Char('r'));
+        let revealed = app.render_frame(80, 24);
+        assert!(
+            revealed.contains("Password revealed. Press r to hide."),
+            "{revealed}"
+        );
+        assert!(revealed.contains("SecretPass-123!"), "{revealed}");
+
+        app.handle_key(Key::Char('r'));
+        let hidden_again = app.render_frame(80, 24);
+        assert!(hidden_again.contains("******** (hidden)"), "{hidden_again}");
+        assert!(!hidden_again.contains("SecretPass-123!"), "{hidden_again}");
+
+        app.handle_key(Key::Char('r'));
+        app.handle_key(Key::Esc);
+        assert_eq!(app.view, View::List);
+        let after_back = app.render_frame(80, 24);
+        assert!(after_back.contains("github (alice)"), "{after_back}");
+        assert!(!after_back.contains("SecretPass-123!"), "{after_back}");
+    }
 
     #[test]
     fn parse_keys_decodes_navigation_and_control_keys() {
