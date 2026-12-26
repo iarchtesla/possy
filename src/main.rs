@@ -9,9 +9,16 @@ mod totp;
 mod tui;
 mod vault;
 
-fn main() {
-    if let Err(error) = cli::run() {
-        eprintln!("Error: {error:#}");
-        std::process::exit(1);
+use std::io::{self, Write};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    match cli::run() {
+        Ok(code) => code,
+        Err(error) => {
+            let message = cli::sanitize_terminal(&format!("{error:#}"));
+            let _ = writeln!(io::stderr().lock(), "Error: {message}");
+            ExitCode::from(1)
+        }
     }
 }

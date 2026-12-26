@@ -4,27 +4,42 @@
 use crate::clipboard::copy_to_clipboard;
 use crate::interactive::{generate_secure_password, prompt_master_password};
 use crate::totp::{self, TotpEntry};
-use crate::vault::{Credential, VaultGuard};
+use crate::vault::{Credential, RefreshOutcome, VaultGuard};
 use anyhow::{anyhow, Result};
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Once;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use zeroize::Zeroizing;
 
 const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H";
 const LEAVE_SCREEN: &[u8] = b"\x1b[0m\x1b[?25h\x1b[?1049l";
 const MIN_WIDTH: usize = 40;
 const MIN_HEIGHT: usize = 10;
+const MAX_TERMINAL_COLS: usize = 512;
+const MAX_TERMINAL_ROWS: usize = 256;
 const STATUS_TTL: Duration = Duration::from_secs(4);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
+const ESCAPE_TIMEOUT: Duration = Duration::from_millis(30);
+const MAX_PENDING_INPUT: usize = 4096;
 const INPUT_LIMIT: usize = 4096;
 const FILTER_LIMIT: usize = 128;
 const FIELD_LABEL_WIDTH: usize = 10;
+const TERMINAL_SIGNALS: [libc::c_int; 7] = [
+    libc::SIGINT,
+    libc::SIGTERM,
+    libc::SIGHUP,
+    libc::SIGQUIT,
+    libc::SIGTSTP,
+    libc::SIGCONT,
+    libc::SIGWINCH,
+];
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static SUSPENDED: AtomicBool = AtomicBool::new(false);
+static RESIZE_PENDING: AtomicBool = AtomicBool::new(false);
 static SAVED_TERMIOS: AtomicPtr<libc::termios> = AtomicPtr::new(std::ptr::null_mut());
 static PANIC_HOOK: Once = Once::new();
 
@@ -33,6 +48,88 @@ extern "C" fn terminate_signal(signal: libc::c_int) {
     unsafe {
         // SAFETY: `_exit` is async-signal-safe and terminates without running destructors.
         libc::_exit(128 + signal);
+    }
+}
+
+extern "C" fn resize_signal(_: libc::c_int) {
+    RESIZE_PENDING.store(true, Ordering::Release);
+}
+
+extern "C" fn suspend_signal(_: libc::c_int) {
+    if TERMINAL_ACTIVE.load(Ordering::Acquire) {
+        emergency_restore();
+        SUSPENDED.store(true, Ordering::Release);
+    }
+    reset_suspend_handler();
+    unsafe {
+        // SAFETY: `raise` sends SIGTSTP to the current thread; the handler returns and the unblocked default action stops the process.
+        libc::raise(libc::SIGTSTP);
+    }
+}
+
+extern "C" fn continue_signal(_: libc::c_int) {
+    if !SUSPENDED.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if !install_suspend_handler_raw() {
+        return;
+    }
+    let pointer = SAVED_TERMIOS.load(Ordering::Acquire);
+    if pointer.is_null() {
+        return;
+    }
+    let original = unsafe {
+        // SAFETY: `pointer` refers to the saved original termios owned by TerminalGuard.
+        *pointer
+    };
+    let raw = build_raw_mode(&original);
+    let mut set: libc::sigset_t = unsafe {
+        // SAFETY: zero-initialized sigset is valid for sigemptyset.
+        std::mem::zeroed()
+    };
+    let mut previous: libc::sigset_t = unsafe {
+        // SAFETY: zero-initialized sigset is valid output storage for sigprocmask.
+        std::mem::zeroed()
+    };
+    unsafe {
+        // SAFETY: `set` and `previous` are valid stack storage.
+        libc::sigemptyset(&mut set);
+        for signal in TERMINAL_SIGNALS {
+            libc::sigaddset(&mut set, signal);
+        }
+    }
+    let blocked = unsafe {
+        // SAFETY: `set` and `previous` are valid sigset storage.
+        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut previous) == 0
+    };
+    let result = unsafe {
+        // SAFETY: `raw` is a valid initialized termios structure for fd 0.
+        libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &raw)
+    };
+    if result == 0 {
+        raw_write_stderr(ENTER_SCREEN);
+        TERMINAL_ACTIVE.store(true, Ordering::Release);
+        RESIZE_PENDING.store(true, Ordering::Release);
+    }
+    if blocked {
+        unsafe {
+            // SAFETY: `previous` is the signal mask saved by the matching SIG_BLOCK call.
+            libc::sigprocmask(libc::SIG_SETMASK, &previous, std::ptr::null_mut());
+        }
+    }
+}
+
+fn errno_value() -> libc::c_int {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        // SAFETY: `__errno_location` returns a valid pointer to thread-local errno.
+        *libc::__errno_location()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)
     }
 }
 
@@ -50,8 +147,7 @@ fn raw_write_stderr(mut bytes: &[u8]) {
                 break;
             }
         } else if written < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
+            if errno_value() != libc::EINTR {
                 break;
             }
         } else {
@@ -61,32 +157,48 @@ fn raw_write_stderr(mut bytes: &[u8]) {
 }
 
 fn emergency_restore() {
-    if !TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+    if !TERMINAL_ACTIVE.load(Ordering::Acquire) {
         return;
     }
     let pointer = SAVED_TERMIOS.load(Ordering::Acquire);
     if !pointer.is_null() {
         unsafe {
-            // SAFETY: `pointer` refers to the leaked original termios saved on entry.
+            // SAFETY: `pointer` refers to the saved original termios owned by TerminalGuard.
             libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, pointer);
         }
     }
     raw_write_stderr(LEAVE_SCREEN);
+    TERMINAL_ACTIVE.store(false, Ordering::Release);
 }
 
 struct TerminalGuard {
-    _private: (),
+    handlers: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
-        let original = read_termios()?;
-        let raw = build_raw_mode(&original);
-        set_termios(&raw)?;
-        SAVED_TERMIOS.store(Box::into_raw(Box::new(original)), Ordering::Release);
-        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        let setup = (|| -> Result<()> {
-            install_signal_handlers()?;
+        let previous_mask = block_terminal_signals()?;
+        let result = (|| -> Result<Self> {
+            let original = read_termios()?;
+            let raw = build_raw_mode(&original);
+            let saved = Box::into_raw(Box::new(original));
+            SAVED_TERMIOS.store(saved, Ordering::Release);
+            let handlers = match install_signal_handlers() {
+                Ok(handlers) => handlers,
+                Err(error) => {
+                    let pointer = SAVED_TERMIOS.swap(std::ptr::null_mut(), Ordering::AcqRel);
+                    if !pointer.is_null() {
+                        unsafe {
+                            // SAFETY: `pointer` was created by `Box::into_raw` above and is not shared.
+                            drop(Box::from_raw(pointer));
+                        }
+                    }
+                    return Err(error);
+                }
+            };
+            let guard = Self { handlers };
+            set_termios(&raw)?;
+            TERMINAL_ACTIVE.store(true, Ordering::Release);
             PANIC_HOOK.call_once(|| {
                 let previous = std::panic::take_hook();
                 std::panic::set_hook(Box::new(move |info| {
@@ -95,20 +207,162 @@ impl TerminalGuard {
                 }));
             });
             write_stderr(ENTER_SCREEN)?;
-            Ok(())
+            Ok(guard)
         })();
-        if let Err(error) = setup {
-            emergency_restore();
-            return Err(error);
+        let restore_result = restore_signal_mask(&previous_mask);
+        match (result, restore_result) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Err(error)) => Err(error.into()),
+            (Ok(guard), Ok(())) => Ok(guard),
         }
-        Ok(Self { _private: () })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        let previous_mask = block_terminal_signals().ok();
         emergency_restore();
+        SUSPENDED.store(false, Ordering::Release);
+        restore_signal_actions(&self.handlers);
+        let pointer = SAVED_TERMIOS.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        if !pointer.is_null() {
+            unsafe {
+                // SAFETY: `pointer` was created by `Box::into_raw` on enter and is now unshared.
+                drop(Box::from_raw(pointer));
+            }
+        }
+        if let Some(mask) = previous_mask {
+            if restore_signal_mask(&mask).is_err() {
+                emergency_restore();
+            }
+        }
     }
+}
+
+fn fill_terminal_signal_set(set: &mut libc::sigset_t) {
+    unsafe {
+        // SAFETY: `set` is valid writable sigset storage.
+        libc::sigemptyset(set);
+        for signal in TERMINAL_SIGNALS {
+            libc::sigaddset(set, signal);
+        }
+    }
+}
+
+fn block_terminal_signals() -> io::Result<libc::sigset_t> {
+    let mut set: libc::sigset_t = unsafe {
+        // SAFETY: zero-initialized sigset is valid for sigemptyset.
+        std::mem::zeroed()
+    };
+    let mut previous: libc::sigset_t = unsafe {
+        // SAFETY: zero-initialized sigset is valid output storage for sigprocmask.
+        std::mem::zeroed()
+    };
+    fill_terminal_signal_set(&mut set);
+    let result = unsafe {
+        // SAFETY: `set` and `previous` are valid sigset storage.
+        libc::sigprocmask(libc::SIG_BLOCK, &set, &mut previous)
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(previous)
+}
+
+fn restore_signal_mask(previous: &libc::sigset_t) -> io::Result<()> {
+    let result = unsafe {
+        // SAFETY: `previous` was saved by a matching sigprocmask call.
+        libc::sigprocmask(libc::SIG_SETMASK, previous, std::ptr::null_mut())
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn handler_for(signal: libc::c_int) -> extern "C" fn(libc::c_int) {
+    if signal == libc::SIGTSTP {
+        suspend_signal
+    } else if signal == libc::SIGCONT {
+        continue_signal
+    } else if signal == libc::SIGWINCH {
+        resize_signal
+    } else {
+        terminate_signal
+    }
+}
+
+fn set_signal_handler(
+    signal: libc::c_int,
+    handler: extern "C" fn(libc::c_int),
+) -> Result<libc::sigaction> {
+    let mut action: libc::sigaction = unsafe {
+        // SAFETY: zeroed sigaction is a valid initializer before its fields are set.
+        std::mem::zeroed()
+    };
+    let sa_handler: libc::sighandler_t = handler as *const () as libc::sighandler_t;
+    action.sa_sigaction = sa_handler;
+    unsafe {
+        // SAFETY: `action` is initialized and `previous` receives the old disposition.
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        let mut previous: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, &action, &mut previous) != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        Ok(previous)
+    }
+}
+
+fn install_suspend_handler_raw() -> bool {
+    let mut action: libc::sigaction = unsafe {
+        // SAFETY: zeroed sigaction is a valid initializer before its fields are set.
+        std::mem::zeroed()
+    };
+    action.sa_sigaction = suspend_signal as *const () as libc::sighandler_t;
+    unsafe {
+        // SAFETY: `action` is initialized before installing the handler.
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut()) == 0
+    }
+}
+
+fn reset_suspend_handler() {
+    let mut action: libc::sigaction = unsafe {
+        // SAFETY: zeroed sigaction is a valid initializer before its fields are set.
+        std::mem::zeroed()
+    };
+    action.sa_sigaction = libc::SIG_DFL;
+    unsafe {
+        // SAFETY: `action` is initialized before installing the default disposition.
+        libc::sigemptyset(&mut action.sa_mask);
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGTSTP, &action, std::ptr::null_mut());
+    }
+}
+
+fn restore_signal_actions(previous: &[(libc::c_int, libc::sigaction)]) {
+    for (signal, action) in previous.iter().rev() {
+        unsafe {
+            // SAFETY: `action` is a previously returned disposition for `signal`.
+            let _ = libc::sigaction(*signal, action, std::ptr::null_mut());
+        }
+    }
+}
+
+fn install_signal_handlers() -> Result<Vec<(libc::c_int, libc::sigaction)>> {
+    let mut previous = Vec::with_capacity(TERMINAL_SIGNALS.len());
+    for signal in TERMINAL_SIGNALS {
+        match set_signal_handler(signal, handler_for(signal)) {
+            Ok(old) => previous.push((signal, old)),
+            Err(error) => {
+                restore_signal_actions(&previous);
+                return Err(error);
+            }
+        }
+    }
+    Ok(previous)
 }
 
 fn read_termios() -> Result<libc::termios> {
@@ -128,11 +382,11 @@ fn read_termios() -> Result<libc::termios> {
 
 fn build_raw_mode(original: &libc::termios) -> libc::termios {
     let mut raw = *original;
-    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
+    raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ECHONL | libc::ISIG | libc::IEXTEN);
     raw.c_iflag &= !(libc::IXON | libc::ICRNL | libc::BRKINT | libc::INPCK | libc::ISTRIP);
     raw.c_oflag &= !libc::OPOST;
     raw.c_cflag |= libc::CS8;
-    raw.c_cc[libc::VMIN] = 0;
+    raw.c_cc[libc::VMIN] = 1;
     raw.c_cc[libc::VTIME] = 0;
     raw
 }
@@ -148,34 +402,25 @@ fn set_termios(termios: &libc::termios) -> Result<()> {
     Ok(())
 }
 
-fn install_signal_handlers() -> Result<()> {
-    for signal in [
-        libc::SIGINT,
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-        libc::SIGTSTP,
-    ] {
-        let result = unsafe {
-            // SAFETY: the handler and mask are initialized before `sigaction`.
-            let mut action: libc::sigaction = std::mem::zeroed();
-            action.sa_sigaction = terminate_signal as *const () as libc::sighandler_t;
-            libc::sigemptyset(&mut action.sa_mask);
-            action.sa_flags = 0;
-            libc::sigaction(signal, &action, std::ptr::null_mut())
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-    }
-    Ok(())
-}
-
 fn write_stderr(bytes: &[u8]) -> Result<()> {
     let mut stderr = io::stderr().lock();
     stderr.write_all(bytes)?;
     stderr.flush()?;
     Ok(())
+}
+
+fn clamp_terminal_size(columns: usize, rows: usize) -> (usize, usize) {
+    (
+        columns.clamp(1, MAX_TERMINAL_COLS),
+        rows.clamp(1, MAX_TERMINAL_ROWS),
+    )
+}
+
+fn terminal_size_from_winsize(size: libc::winsize) -> (usize, usize) {
+    if size.ws_col > 0 && size.ws_row > 0 {
+        return clamp_terminal_size(usize::from(size.ws_col), usize::from(size.ws_row));
+    }
+    (80, 24)
 }
 
 fn terminal_size() -> (usize, usize) {
@@ -187,8 +432,8 @@ fn terminal_size() -> (usize, usize) {
         // SAFETY: `size` is writable and fd 2 is an open descriptor.
         libc::ioctl(libc::STDERR_FILENO, libc::TIOCGWINSZ, &mut size)
     };
-    if result == 0 && size.ws_col > 0 && size.ws_row > 0 {
-        return (usize::from(size.ws_col), usize::from(size.ws_row));
+    if result == 0 {
+        return terminal_size_from_winsize(size);
     }
     (80, 24)
 }
@@ -262,16 +507,16 @@ enum Key {
     Unknown,
 }
 
-fn parse_keys(bytes: &[u8]) -> Vec<Key> {
+fn parse_prefix(bytes: &[u8]) -> (Vec<Key>, usize) {
     let mut keys = Vec::new();
     let mut index = 0;
-    while index < bytes.len() {
-        let Some(&byte) = bytes.get(index) else {
-            break;
-        };
+    while let Some(&byte) = bytes.get(index) {
         match byte {
             0x1b => {
-                if bytes.get(index + 1) == Some(&b'[') {
+                let Some(&next) = bytes.get(index + 1) else {
+                    return (keys, index);
+                };
+                if next == b'[' {
                     let start = index + 2;
                     let mut end = start;
                     while let Some(&value) = bytes.get(end) {
@@ -280,43 +525,42 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
                         }
                         end += 1;
                     }
-                    if let Some(&final_byte) = bytes.get(end) {
-                        let params = bytes.get(start..end).unwrap_or(&[]);
-                        keys.push(match (final_byte, params) {
-                            (b'A', _) => Key::Up,
-                            (b'B', _) => Key::Down,
-                            (b'C', _) => Key::Right,
-                            (b'D', _) => Key::Left,
-                            (b'Z', _) => Key::BackTab,
-                            (b'H', _) => Key::Home,
-                            (b'F', _) => Key::End,
-                            (b'~', b"5") => Key::PageUp,
-                            (b'~', b"6") => Key::PageDown,
-                            (b'~', b"1") | (b'~', b"7") => Key::Home,
-                            (b'~', b"4") | (b'~', b"8") => Key::End,
-                            _ => Key::Unknown,
-                        });
-                        index = end + 1;
-                        continue;
-                    }
-                    keys.push(Key::Esc);
-                    index += 1;
+                    let Some(&final_byte) = bytes.get(end) else {
+                        return (keys, index);
+                    };
+                    let params = bytes.get(start..end).unwrap_or(&[]);
+                    keys.push(match (final_byte, params) {
+                        (b'A', _) => Key::Up,
+                        (b'B', _) => Key::Down,
+                        (b'C', _) => Key::Right,
+                        (b'D', _) => Key::Left,
+                        (b'Z', _) => Key::BackTab,
+                        (b'H', _) => Key::Home,
+                        (b'F', _) => Key::End,
+                        (b'~', b"5") => Key::PageUp,
+                        (b'~', b"6") => Key::PageDown,
+                        (b'~', b"1") | (b'~', b"7") => Key::Home,
+                        (b'~', b"4") | (b'~', b"8") => Key::End,
+                        _ => Key::Unknown,
+                    });
+                    index = end + 1;
                     continue;
                 }
-                if bytes.get(index + 1) == Some(&b'O') {
-                    if let Some(&final_byte) = bytes.get(index + 2) {
-                        keys.push(match final_byte {
-                            b'A' => Key::Up,
-                            b'B' => Key::Down,
-                            b'C' => Key::Right,
-                            b'D' => Key::Left,
-                            b'H' => Key::Home,
-                            b'F' => Key::End,
-                            _ => Key::Unknown,
-                        });
-                        index += 3;
-                        continue;
-                    }
+                if next == b'O' {
+                    let Some(&final_byte) = bytes.get(index + 2) else {
+                        return (keys, index);
+                    };
+                    keys.push(match final_byte {
+                        b'A' => Key::Up,
+                        b'B' => Key::Down,
+                        b'C' => Key::Right,
+                        b'D' => Key::Left,
+                        b'H' => Key::Home,
+                        b'F' => Key::End,
+                        _ => Key::Unknown,
+                    });
+                    index += 3;
+                    continue;
                 }
                 keys.push(Key::Esc);
                 index += 1;
@@ -365,6 +609,8 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
                                 }
                             }
                             index += valid;
+                        } else if error.error_len().is_none() {
+                            return (keys, index);
                         } else {
                             index += 1;
                         }
@@ -377,7 +623,74 @@ fn parse_keys(bytes: &[u8]) -> Vec<Key> {
             }
         }
     }
+    (keys, index)
+}
+
+#[cfg(test)]
+fn parse_keys(bytes: &[u8]) -> Vec<Key> {
+    let (mut keys, consumed) = parse_prefix(bytes);
+    if bytes.get(consumed..).is_some_and(|rest| rest == [0x1b]) {
+        keys.push(Key::Esc);
+    }
     keys
+}
+
+struct PendingInput {
+    bytes: Vec<u8>,
+    escape_deadline: Option<Instant>,
+}
+
+impl PendingInput {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            escape_deadline: None,
+        }
+    }
+
+    fn push(&mut self, data: &[u8]) -> Result<()> {
+        if self.bytes.len().saturating_add(data.len()) > MAX_PENDING_INPUT {
+            return Err(anyhow!("pending terminal input exceeds maximum size"));
+        }
+        self.bytes.extend_from_slice(data);
+        Ok(())
+    }
+
+    fn drain_keys(&mut self, now: Instant) -> Vec<Key> {
+        let (mut keys, consumed) = parse_prefix(&self.bytes);
+        if consumed > 0 {
+            self.bytes.drain(..consumed);
+        }
+        if self.bytes == [0x1b] {
+            let deadline = *self
+                .escape_deadline
+                .get_or_insert_with(|| now + ESCAPE_TIMEOUT);
+            if now >= deadline {
+                keys.push(Key::Esc);
+                self.bytes.clear();
+                self.escape_deadline = None;
+            }
+        } else {
+            self.escape_deadline = None;
+        }
+        keys
+    }
+
+    fn poll_timeout_ms(&self, max_ms: libc::c_int) -> libc::c_int {
+        if max_ms <= 0 {
+            return max_ms;
+        }
+        let Some(deadline) = self.escape_deadline else {
+            return max_ms;
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return 0;
+        }
+        libc::c_int::try_from(remaining.as_millis().max(1))
+            .unwrap_or(max_ms)
+            .min(max_ms)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -434,10 +747,12 @@ struct Canvas {
 
 impl Canvas {
     fn new(width: usize, height: usize) -> Self {
+        let width = width.clamp(1, MAX_TERMINAL_COLS);
+        let height = height.clamp(1, MAX_TERMINAL_ROWS);
         Self {
             width,
             height,
-            cells: vec![Cell::blank(Style::Normal); width.saturating_mul(height)],
+            cells: vec![Cell::blank(Style::Normal); width * height],
         }
     }
 
@@ -535,7 +850,7 @@ impl Canvas {
     }
 
     fn render(&self) -> String {
-        let mut output = String::with_capacity(self.width.saturating_mul(self.height));
+        let mut output = String::with_capacity(self.width * self.height);
         output.push_str("\x1b[H");
         for row in 0..self.height {
             output.push_str("\x1b[2K");
@@ -564,6 +879,12 @@ impl Canvas {
             }
         }
         output
+    }
+}
+
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        self.cells.fill(Cell::blank(Style::Normal));
     }
 }
 
@@ -688,26 +1009,38 @@ pub fn run(vault_path: &Path) -> Result<()> {
     let result = app.run();
     drop(terminal);
     if result.is_ok() {
-        eprintln!("Vault locked.");
+        if let Err(error) = writeln!(io::stderr().lock(), "Vault locked.") {
+            if error.kind() != io::ErrorKind::BrokenPipe {
+                return Err(error.into());
+            }
+        }
     }
     result
 }
 
-fn input_modal(flow: InputFlow) -> Modal {
-    let (title, prompt, secret) = match flow {
+fn input_modal_labels(flow: InputFlow) -> (&'static str, &'static str, bool) {
+    match flow {
         InputFlow::CredentialService => ("Add credential", "Service name", false),
         InputFlow::CredentialUsername => ("Add credential", "Username", false),
         InputFlow::CredentialPassword => ("Add credential", "Password", true),
         InputFlow::TotpService => ("Add TOTP", "Service name", false),
         InputFlow::TotpSecret => ("Add TOTP", "Secret (Base32) or otpauth URI", true),
-    };
+    }
+}
+
+fn input_modal_with_buffer(flow: InputFlow, buffer: Zeroizing<String>) -> Modal {
+    let (title, prompt, secret) = input_modal_labels(flow);
     Modal::Input {
         flow,
         title: title.to_string(),
         prompt: prompt.to_string(),
-        buffer: Zeroizing::new(String::new()),
+        buffer,
         secret,
     }
+}
+
+fn input_modal(flow: InputFlow) -> Modal {
+    input_modal_with_buffer(flow, Zeroizing::new(String::new()))
 }
 
 fn matches_needle(haystack: &str, needle_lower: &str) -> bool {
@@ -746,6 +1079,7 @@ impl App {
         let mut dirty = true;
         let mut last_second = totp::current_timestamp().ok();
         let mut last_refresh = Instant::now();
+        let mut pending = PendingInput::new();
         loop {
             let now_second = totp::current_timestamp().ok();
             if now_second != last_second {
@@ -755,46 +1089,59 @@ impl App {
             if self.clear_expired_status() {
                 dirty = true;
             }
-            if last_refresh.elapsed() >= REFRESH_INTERVAL {
-                self.refresh_from_disk();
-                last_refresh = Instant::now();
+            if RESIZE_PENDING.swap(false, Ordering::AcqRel) {
                 dirty = true;
+            }
+            if last_refresh.elapsed() >= REFRESH_INTERVAL {
+                if self.refresh_from_disk() {
+                    dirty = true;
+                }
+                last_refresh = Instant::now();
             }
             if dirty {
                 let (width, height) = terminal_size();
-                let frame = self.render_frame(width, height);
+                let frame = Zeroizing::new(self.render_frame(width, height));
                 write_stderr(frame.as_bytes())?;
                 dirty = false;
             }
-            if let Some(bytes) = poll_stdin(150)? {
-                for key in parse_keys(&bytes) {
-                    if !self.handle_key(key) {
-                        return Ok(());
-                    }
-                    dirty = true;
+            let timeout = pending.poll_timeout_ms(150);
+            if let Some(bytes) = poll_stdin(timeout)? {
+                pending.push(&bytes)?;
+            }
+            for key in pending.drain_keys(Instant::now()) {
+                if !self.handle_key(key) {
+                    return Ok(());
                 }
+                dirty = true;
             }
         }
     }
 
-    fn refresh_from_disk(&mut self) {
+    fn refresh_from_disk(&mut self) -> bool {
         let selected_before = if self.view == View::Detail {
             self.selected_service()
         } else {
             None
         };
-        let refresh_error = self.session.refresh().err();
-        if self.view == View::Detail
-            && (selected_before.is_none() || selected_before != self.selected_service())
-        {
-            self.view = View::List;
-            self.reveal = false;
-            self.set_status("Selected entry is no longer available.", StatusKind::Error);
-        }
-        if let Some(error) = refresh_error {
-            self.set_status(format!("Vault refresh failed: {error}"), StatusKind::Error);
-        }
-        self.ensure_selection();
+        let changed = match self.session.refresh_bounded(Duration::from_millis(10)) {
+            Ok(RefreshOutcome::Unchanged) | Ok(RefreshOutcome::Locked) => false,
+            Ok(RefreshOutcome::Updated) => {
+                if self.view == View::Detail
+                    && (selected_before.is_none() || selected_before != self.selected_service())
+                {
+                    self.view = View::List;
+                    self.reveal = false;
+                    self.set_status("Selected entry is no longer available.", StatusKind::Error);
+                }
+                self.ensure_selection();
+                true
+            }
+            Err(error) => {
+                self.set_status(format!("Vault refresh failed: {error}"), StatusKind::Error);
+                true
+            }
+        };
+        changed
     }
 
     fn set_status(&mut self, text: impl Into<String>, kind: StatusKind) {
@@ -1203,7 +1550,7 @@ impl App {
             },
             Modal::PasswordChoice => match key {
                 Key::Char('g') | Key::Char('G') => {
-                    let Some(pending) = self.pending_credential.take() else {
+                    let Some(pending) = self.pending_credential.as_ref() else {
                         self.set_status("Nothing to add.", StatusKind::Error);
                         return;
                     };
@@ -1211,13 +1558,18 @@ impl App {
                     let username = pending.username.to_string();
                     match generate_secure_password() {
                         Ok(password) => {
-                            self.save_credential(service, username, password.as_str(), true)
+                            if self.save_credential(&service, &username, password.as_str(), true) {
+                                self.pending_credential = None;
+                            } else {
+                                self.modal = Modal::PasswordChoice;
+                            }
                         }
                         Err(error) => {
                             self.set_status(
                                 format!("Password generation failed: {error}"),
                                 StatusKind::Error,
                             );
+                            self.modal = Modal::PasswordChoice;
                         }
                     }
                 }
@@ -1263,7 +1615,7 @@ impl App {
                 let service = buffer.trim().to_string();
                 if service.is_empty() {
                     self.set_status("Service name must not be empty.", StatusKind::Error);
-                    self.modal = input_modal(flow);
+                    self.modal = input_modal_with_buffer(flow, buffer);
                     return;
                 }
                 self.pending_credential = Some(PendingCredential {
@@ -1283,75 +1635,85 @@ impl App {
             InputFlow::CredentialPassword => {
                 if buffer.is_empty() {
                     self.set_status("Password must not be empty.", StatusKind::Error);
-                    self.modal = input_modal(flow);
+                    self.modal = input_modal_with_buffer(flow, buffer);
                     return;
                 }
-                let Some(pending) = self.pending_credential.take() else {
+                let Some(pending) = self.pending_credential.as_ref() else {
                     self.set_status("Credential entry state lost.", StatusKind::Error);
                     return;
                 };
                 let service = pending.service.to_string();
                 let username = pending.username.to_string();
-                self.save_credential(service, username, buffer.as_str(), false);
+                if self.save_credential(&service, &username, buffer.as_str(), false) {
+                    self.pending_credential = None;
+                } else {
+                    self.modal = input_modal_with_buffer(flow, buffer);
+                }
             }
             InputFlow::TotpService => {
                 let service = buffer.trim().to_string();
                 if service.is_empty() {
                     self.set_status("Service name must not be empty.", StatusKind::Error);
-                    self.modal = input_modal(flow);
+                    self.modal = input_modal_with_buffer(flow, buffer);
                     return;
                 }
                 self.pending_totp_service = Some(Zeroizing::new(service));
                 self.modal = input_modal(InputFlow::TotpSecret);
             }
             InputFlow::TotpSecret => {
-                let Some(service) = self.pending_totp_service.take() else {
+                let Some(service) = self
+                    .pending_totp_service
+                    .as_ref()
+                    .map(|value| value.to_string())
+                else {
                     self.set_status("TOTP entry state lost.", StatusKind::Error);
                     return;
                 };
-                let result = (|| -> Result<()> {
-                    let config = totp::parse_secret_or_uri(buffer.as_str())?;
-                    config.validate()?;
-                    let entry = TotpEntry {
-                        service: service.to_string(),
-                        digits: config.digits,
-                        period: config.period,
-                        algorithm: config.algorithm,
-                        issuer: config.issuer.clone(),
-                        account: config.account.clone(),
-                        secret: config.secret.clone(),
-                    };
-                    drop(config);
-                    let service_name = service.to_string();
-                    self.session.mutate(|vault| {
-                        if vault
-                            .totps
-                            .iter()
-                            .any(|existing| existing.service == service_name)
-                        {
-                            return Err(anyhow!(
-                                "TOTP already configured for service '{service_name}'"
-                            ));
-                        }
-                        vault.totps.push(entry);
-                        Ok(())
-                    })
-                })();
+                let mut config = match totp::parse_secret_or_uri(buffer.as_str()) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.set_status(format!("Failed to add TOTP: {error}"), StatusKind::Error);
+                        self.modal = input_modal_with_buffer(flow, buffer);
+                        return;
+                    }
+                };
+                let entry = TotpEntry {
+                    service: service.clone(),
+                    digits: config.digits,
+                    period: config.period,
+                    algorithm: config.algorithm,
+                    issuer: config.issuer.take(),
+                    account: config.account.take(),
+                    secret: std::mem::take(&mut config.secret),
+                };
+                let result = self.session.mutate(|vault| {
+                    if vault
+                        .totps
+                        .iter()
+                        .any(|existing| existing.service == service)
+                    {
+                        return Err(anyhow!("TOTP already configured for service '{service}'"));
+                    }
+                    vault.totps.push(entry);
+                    Ok(())
+                });
                 match result {
                     Ok(()) => {
+                        self.pending_totp_service = None;
                         self.section = Section::Authenticator;
                         self.filter.clear();
                         self.filter_editing = false;
                         self.reveal = false;
-                        self.select_service(service.as_str());
+                        self.select_service(&service);
                         self.view = View::Detail;
                         self.set_status(
-                            format!("TOTP added for '{}'.", service.as_str()),
+                            format!("TOTP added for '{service}'."),
                             StatusKind::Success,
                         );
                     }
                     Err(error) => {
                         self.set_status(format!("Failed to add TOTP: {error}"), StatusKind::Error);
+                        self.modal = input_modal_with_buffer(flow, buffer);
                     }
                 }
             }
@@ -1360,14 +1722,14 @@ impl App {
 
     fn save_credential(
         &mut self,
-        service: String,
-        username: String,
+        service: &str,
+        username: &str,
         password: &str,
         generated: bool,
-    ) {
+    ) -> bool {
         let credential = Credential {
-            service: service.clone(),
-            username,
+            service: service.to_string(),
+            username: username.to_string(),
             password: password.to_string(),
         };
         let result = self.session.mutate(|vault| {
@@ -1387,7 +1749,7 @@ impl App {
                 self.filter.clear();
                 self.filter_editing = false;
                 self.reveal = false;
-                self.select_service(&service);
+                self.select_service(service);
                 self.view = View::Detail;
                 let message = if generated {
                     format!("Generated password saved for '{service}' (press c to copy).")
@@ -1395,8 +1757,12 @@ impl App {
                     format!("Credential saved for '{service}'.")
                 };
                 self.set_status(message, StatusKind::Success);
+                true
             }
-            Err(error) => self.set_status(format!("Save failed: {error}"), StatusKind::Error),
+            Err(error) => {
+                self.set_status(format!("Save failed: {error}"), StatusKind::Error);
+                false
+            }
         }
     }
 
@@ -1508,8 +1874,7 @@ impl App {
                     .get(index)
                     .ok_or_else(|| anyhow!("No credential selected"))?;
                 let service = credential.service.clone();
-                let password = Zeroizing::new(credential.password.clone());
-                copy_to_clipboard(password.as_str())?;
+                copy_to_clipboard(&credential.password)?;
                 Ok(format!("Password for '{service}' copied."))
             })(),
             Section::Authenticator => (|| -> Result<String> {
@@ -1523,11 +1888,9 @@ impl App {
                     .get(index)
                     .ok_or_else(|| anyhow!("No TOTP entry selected"))?;
                 let service = entry.service.clone();
-                let config = entry.config();
                 let now = totp::current_timestamp()?;
-                let code = Zeroizing::new(totp::totp_at(&config, now)?);
-                let remaining = totp::remaining_seconds(config.period, now)?;
-                drop(config);
+                let code = Zeroizing::new(entry.totp_at(now)?);
+                let remaining = totp::remaining_seconds(entry.period, now)?;
                 copy_to_clipboard(code.as_str())?;
                 Ok(format!(
                     "TOTP code for '{service}' copied (expires in {remaining}s)."
@@ -1910,11 +2273,10 @@ impl App {
         let Some(entry) = self.session.vault.totps.get(index) else {
             return;
         };
-        let config = entry.config();
         let output = (|| -> Result<(Zeroizing<String>, u64)> {
             let now = totp::current_timestamp()?;
-            let code = Zeroizing::new(totp::totp_at(&config, now)?);
-            let remaining = totp::remaining_seconds(config.period, now)?;
+            let code = Zeroizing::new(entry.totp_at(now)?);
+            let remaining = totp::remaining_seconds(entry.period, now)?;
             Ok((code, remaining))
         })();
         let mut row = y.saturating_add(1);
@@ -1945,7 +2307,7 @@ impl App {
                     let bar_width = width.saturating_sub(4).clamp(1, 30);
                     let bar_width_u64 = u64::try_from(bar_width).unwrap_or(1);
                     let filled =
-                        usize::try_from(remaining.saturating_mul(bar_width_u64) / config.period)
+                        usize::try_from(remaining.saturating_mul(bar_width_u64) / entry.period)
                             .unwrap_or(0)
                             .min(bar_width);
                     let bar = format!(
@@ -2013,7 +2375,6 @@ impl App {
                 width.saturating_sub(1),
             );
         }
-        drop(config);
     }
 
     fn draw_modal(&self, canvas: &mut Canvas) {
@@ -2075,11 +2436,14 @@ impl App {
                 )
             }
         };
-        let mut desired_width = title.chars().count().saturating_add(6);
+        let mut desired_width = UnicodeWidthStr::width(title.as_str()).saturating_add(6);
         for (text, _) in &lines {
-            desired_width = desired_width.max(text.chars().count().saturating_add(4));
+            desired_width =
+                desired_width.max(UnicodeWidthStr::width(text.as_str()).saturating_add(4));
         }
-        desired_width = desired_width.max(hints.len().saturating_add(4)).max(36);
+        desired_width = desired_width
+            .max(UnicodeWidthStr::width(hints).saturating_add(4))
+            .max(36);
         let box_width = desired_width
             .min(canvas.width.saturating_sub(4))
             .max(20)
@@ -2129,7 +2493,7 @@ impl App {
 }
 
 fn put_centered(canvas: &mut Canvas, row: usize, text: &str, style: Style, width: usize) {
-    let text_width: usize = text.chars().filter_map(UnicodeWidthChar::width).sum();
+    let text_width = UnicodeWidthStr::width(text);
     let x = width.saturating_sub(text_width) / 2;
     canvas.put(x, row, text, style, width.saturating_sub(x));
 }
@@ -2164,20 +2528,26 @@ fn draw_field(
 
 fn display_input(buffer: &str, secret: bool, max_columns: usize) -> String {
     let width = max_columns.max(1);
-    let mut characters: Vec<char> = if secret {
-        let count = buffer.chars().count().min(width.saturating_sub(1).max(1));
-        vec!['*'; count]
+    let budget = width.saturating_sub(1);
+    let mut output = String::new();
+    if secret {
+        let count = buffer.chars().count().min(budget);
+        output.extend(std::iter::repeat_n('*', count));
     } else {
-        buffer.chars().collect()
-    };
-    if characters.len() >= width {
-        let keep = width.saturating_sub(1);
-        let start = characters.len().saturating_sub(keep);
-        characters.drain(..start);
-    }
-    let mut output = String::with_capacity(characters.len() + 1);
-    for character in characters {
-        output.push(character);
+        let mut characters = Vec::new();
+        let mut used: usize = 0;
+        for character in buffer.chars().rev() {
+            let character_width = UnicodeWidthChar::width(character).unwrap_or(0);
+            if used.saturating_add(character_width) > budget {
+                break;
+            }
+            used += character_width;
+            characters.push(character);
+        }
+        characters.reverse();
+        for character in characters {
+            output.push(character);
+        }
     }
     output.push('_');
     output
@@ -2197,6 +2567,8 @@ mod tests {
             vault: crate::vault::Vault::default(),
             key_material,
             path: std::path::PathBuf::from("test-vault"),
+            is_legacy: false,
+            fingerprint: None,
         })
     }
 
@@ -2247,6 +2619,74 @@ mod tests {
         let after_back = app.render_frame(80, 24);
         assert!(after_back.contains("github (alice)"), "{after_back}");
         assert!(!after_back.contains("SecretPass-123!"), "{after_back}");
+    }
+
+    #[test]
+    fn pending_input_buffers_split_utf8_csi_and_standalone_escape() {
+        let start = Instant::now();
+        let mut pending = PendingInput::new();
+        pending.push(&[0xc3]).unwrap();
+        assert!(pending.drain_keys(start).is_empty());
+        pending.push(&[0xa9]).unwrap();
+        assert_eq!(pending.drain_keys(start), vec![Key::Char('é')]);
+
+        pending.push(b"\x1b[").unwrap();
+        assert!(pending.drain_keys(start).is_empty());
+        pending.push(b"A").unwrap();
+        assert_eq!(pending.drain_keys(start), vec![Key::Up]);
+
+        pending.push(b"\x1b").unwrap();
+        assert!(pending.drain_keys(start).is_empty());
+        assert_eq!(pending.drain_keys(start + ESCAPE_TIMEOUT), vec![Key::Esc]);
+        assert!(pending.bytes.is_empty());
+    }
+
+    #[test]
+    fn pending_input_rejects_oversized_buffers() {
+        let mut pending = PendingInput::new();
+        let oversized = vec![b'a'; MAX_PENDING_INPUT + 1];
+        assert!(pending.push(&oversized).is_err());
+        pending.push(&vec![b'a'; MAX_PENDING_INPUT]).unwrap();
+        assert!(pending.push(b"b").is_err());
+    }
+
+    #[test]
+    fn terminal_and_canvas_dimensions_are_clamped() {
+        assert_eq!(clamp_terminal_size(0, 0), (1, 1));
+        assert_eq!(
+            clamp_terminal_size(usize::MAX, usize::MAX),
+            (MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS)
+        );
+        let forged = libc::winsize {
+            ws_row: u16::MAX,
+            ws_col: u16::MAX,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(
+            terminal_size_from_winsize(forged),
+            (MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS)
+        );
+        let canvas = Canvas::new(usize::MAX, usize::MAX);
+        assert_eq!(canvas.width, MAX_TERMINAL_COLS);
+        assert_eq!(canvas.height, MAX_TERMINAL_ROWS);
+    }
+
+    #[test]
+    fn validation_failure_retains_modal_input_and_pending_state() {
+        let mut app = test_app();
+        app.open_add();
+        app.modal =
+            input_modal_with_buffer(InputFlow::CredentialService, Zeroizing::new("   ".into()));
+        app.handle_key(Key::Enter);
+        match &app.modal {
+            Modal::Input { buffer, .. } => assert_eq!(buffer.as_str(), "   "),
+            _ => panic!("expected input modal to remain"),
+        }
+        app.modal =
+            input_modal_with_buffer(InputFlow::CredentialPassword, Zeroizing::new(String::new()));
+        app.handle_key(Key::Enter);
+        assert!(matches!(app.modal, Modal::Input { .. }));
     }
 
     #[test]

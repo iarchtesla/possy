@@ -10,6 +10,7 @@ use zeroize::Zeroizing;
 pub const KEY_LEN: usize = 32;
 pub const NONCE_LEN: usize = 12;
 pub const SALT_LEN: usize = 16;
+pub const MAX_PASSWORD_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct KdfParams {
@@ -28,16 +29,27 @@ impl Default for KdfParams {
     }
 }
 
+const MAX_KDF_M_COST: u32 = 262_144;
+const MAX_KDF_T_COST: u32 = 8;
+const MAX_KDF_P_COST: u32 = 8;
+const MAX_KDF_WORK: u64 = 524_288;
+
 impl KdfParams {
     pub fn validate(self) -> Result<()> {
-        if self.p_cost == 0 || self.p_cost > 16 {
+        if self.p_cost == 0 || self.p_cost > MAX_KDF_P_COST {
             return Err(anyhow!("invalid Argon2 parallelism"));
         }
-        if self.m_cost < self.p_cost.saturating_mul(8) || self.m_cost > 262_144 {
+        if self.m_cost < self.p_cost.saturating_mul(8) || self.m_cost > MAX_KDF_M_COST {
             return Err(anyhow!("invalid Argon2 memory cost"));
         }
-        if self.t_cost == 0 || self.t_cost > 16 {
+        if self.t_cost == 0 || self.t_cost > MAX_KDF_T_COST {
             return Err(anyhow!("invalid Argon2 iteration count"));
+        }
+        let work = u64::from(self.m_cost)
+            .checked_mul(u64::from(self.t_cost))
+            .ok_or_else(|| anyhow!("invalid Argon2 work factor"))?;
+        if work > MAX_KDF_WORK {
+            return Err(anyhow!("invalid Argon2 work factor"));
         }
         Ok(())
     }
@@ -55,6 +67,9 @@ pub fn derive_key(
     kdf: KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
     kdf.validate()?;
+    if master_password.len() > MAX_PASSWORD_BYTES {
+        return Err(anyhow!("master password exceeds maximum length"));
+    }
     if salt.len() != SALT_LEN {
         return Err(anyhow!("invalid key-derivation salt"));
     }
