@@ -5,7 +5,7 @@ use anyhow::{anyhow, Result};
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 type HmacSha1 = Hmac<Sha1>;
 type HmacSha256 = Hmac<Sha256>;
@@ -22,37 +22,39 @@ pub enum Algorithm {
 
 impl Algorithm {
     pub fn from_str_value(s: &str) -> Result<Self> {
-        match s.to_uppercase().as_str() {
-            "SHA1" => Ok(Algorithm::Sha1),
-            "SHA256" => Ok(Algorithm::Sha256),
-            "SHA512" => Ok(Algorithm::Sha512),
-            _ => Err(anyhow!(
+        if s.eq_ignore_ascii_case("sha1") {
+            Ok(Algorithm::Sha1)
+        } else if s.eq_ignore_ascii_case("sha256") {
+            Ok(Algorithm::Sha256)
+        } else if s.eq_ignore_ascii_case("sha512") {
+            Ok(Algorithm::Sha512)
+        } else {
+            Err(anyhow!(
                 "invalid algorithm: {s}; expected SHA1, SHA256, or SHA512"
-            )),
+            ))
         }
     }
 
     fn hotp(&self, key: &[u8], counter: u64, digits: u32) -> Result<String> {
         validate_digits(digits)?;
         let counter_bytes = counter.to_be_bytes();
-        let result: Vec<u8> = match self {
+        match self {
             Algorithm::Sha1 => {
                 let mut mac = HmacSha1::new_from_slice(key)?;
                 mac.update(&counter_bytes);
-                mac.finalize().into_bytes().to_vec()
+                truncate_hmac(&mac.finalize().into_bytes(), digits)
             }
             Algorithm::Sha256 => {
                 let mut mac = HmacSha256::new_from_slice(key)?;
                 mac.update(&counter_bytes);
-                mac.finalize().into_bytes().to_vec()
+                truncate_hmac(&mac.finalize().into_bytes(), digits)
             }
             Algorithm::Sha512 => {
                 let mut mac = HmacSha512::new_from_slice(key)?;
                 mac.update(&counter_bytes);
-                mac.finalize().into_bytes().to_vec()
+                truncate_hmac(&mac.finalize().into_bytes(), digits)
             }
-        };
-        Ok(truncate_hmac(&result, digits))
+        }
     }
 }
 
@@ -80,14 +82,32 @@ fn validate_secret(secret: &[u8]) -> Result<()> {
     }
 }
 
-fn truncate_hmac(hmac_result: &[u8], digits: u32) -> String {
-    let offset = (hmac_result[hmac_result.len() - 1] & 0x0f) as usize;
-    let binary = ((hmac_result[offset] & 0x7f) as u32) << 24
-        | (hmac_result[offset + 1] as u32) << 16
-        | (hmac_result[offset + 2] as u32) << 8
-        | (hmac_result[offset + 3] as u32);
-    let modulus = 10_u32.pow(digits);
-    format!("{:0width$}", binary % modulus, width = digits as usize)
+fn truncate_hmac(hmac_result: &[u8], digits: u32) -> Result<String> {
+    let last = hmac_result
+        .last()
+        .ok_or_else(|| anyhow!("invalid HMAC output"))?;
+    let offset = usize::from(last & 0x0f);
+    let end = offset
+        .checked_add(4)
+        .ok_or_else(|| anyhow!("invalid HMAC offset"))?;
+    let segment = hmac_result
+        .get(offset..end)
+        .ok_or_else(|| anyhow!("invalid HMAC output length"))?;
+    let bytes: [u8; 4] = segment
+        .try_into()
+        .map_err(|_| anyhow!("invalid HMAC output length"))?;
+    let binary = (u32::from(bytes[0] & 0x7f) << 24)
+        | (u32::from(bytes[1]) << 16)
+        | (u32::from(bytes[2]) << 8)
+        | u32::from(bytes[3]);
+    let modulus = 10_u32
+        .checked_pow(digits)
+        .ok_or_else(|| anyhow!("invalid digits"))?;
+    Ok(format!(
+        "{:0width$}",
+        binary % modulus,
+        width = usize::try_from(digits).map_err(|_| anyhow!("invalid digits"))?
+    ))
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -158,20 +178,18 @@ pub struct TotpEntry {
 
 impl TotpEntry {
     pub fn validate(&self) -> Result<()> {
+        if self.service.trim().is_empty() {
+            return Err(anyhow!("service name must not be empty"));
+        }
         validate_secret(&self.secret)?;
         validate_digits(self.digits)?;
         validate_period(self.period)
     }
 
-    pub fn config(&self) -> TotpConfig {
-        TotpConfig {
-            secret: self.secret.clone(),
-            digits: self.digits,
-            period: self.period,
-            algorithm: self.algorithm,
-            issuer: self.issuer.clone(),
-            account: self.account.clone(),
-        }
+    pub fn totp_at(&self, timestamp: u64) -> Result<String> {
+        self.validate()?;
+        let counter = timestamp / self.period;
+        self.algorithm.hotp(&self.secret, counter, self.digits)
     }
 }
 
@@ -202,7 +220,7 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
     if unpadded.is_empty() {
         return Err(anyhow!("invalid base32: empty secret"));
     }
-    if unpadded.contains('=') || !padding.chars().all(|c| c == '=') {
+    if !padding.chars().all(|c| c == '=') {
         return Err(anyhow!("invalid base32: non-trailing padding"));
     }
     if unpadded.bytes().any(|b| !is_base32_byte(b)) {
@@ -214,16 +232,16 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
         return Err(anyhow!("invalid base32 quantum length"));
     }
     let expected_padding = (8 - remainder) % 8;
-    if !padding.is_empty() {
-        if padding.len() != expected_padding {
-            return Err(anyhow!("invalid base32 padding length"));
-        }
-        if (unpadded.len() + padding.len()) % 8 != 0 {
-            return Err(anyhow!("invalid base32 padded length"));
-        }
+    if !padding.is_empty() && padding.len() != expected_padding {
+        return Err(anyhow!("invalid base32 padding length"));
     }
 
-    let mut output = zeroize::Zeroizing::new(Vec::with_capacity(unpadded.len() * 5 / 8));
+    let capacity = unpadded
+        .len()
+        .checked_mul(5)
+        .ok_or_else(|| anyhow!("invalid base32: secret is too long"))?
+        / 8;
+    let mut output = zeroize::Zeroizing::new(Vec::with_capacity(capacity));
     let mut buffer = 0_u32;
     let mut bits = 0_u32;
     for ch in unpadded.chars() {
@@ -258,28 +276,35 @@ fn base32_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn percent_decode(input: &str) -> Result<String> {
+fn percent_decode(input: &str) -> Result<Zeroizing<String>> {
     let bytes = input.as_bytes();
-    let mut output = zeroize::Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut output = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut idx = 0;
     while idx < bytes.len() {
-        if bytes[idx] == b'%' {
-            if idx + 2 >= bytes.len() {
-                return Err(anyhow!("malformed percent escape"));
-            }
-            let high =
-                hex_value(bytes[idx + 1]).ok_or_else(|| anyhow!("malformed percent escape"))?;
-            let low =
-                hex_value(bytes[idx + 2]).ok_or_else(|| anyhow!("malformed percent escape"))?;
+        let current = bytes
+            .get(idx)
+            .copied()
+            .ok_or_else(|| anyhow!("malformed percent escape"))?;
+        if current == b'%' {
+            let high_byte = bytes
+                .get(idx + 1)
+                .copied()
+                .ok_or_else(|| anyhow!("malformed percent escape"))?;
+            let low_byte = bytes
+                .get(idx + 2)
+                .copied()
+                .ok_or_else(|| anyhow!("malformed percent escape"))?;
+            let high = hex_value(high_byte).ok_or_else(|| anyhow!("malformed percent escape"))?;
+            let low = hex_value(low_byte).ok_or_else(|| anyhow!("malformed percent escape"))?;
             output.push((high << 4) | low);
             idx += 3;
         } else {
-            output.push(bytes[idx]);
+            output.push(current);
             idx += 1;
         }
     }
     match String::from_utf8(std::mem::take(&mut *output)) {
-        Ok(value) => Ok(value),
+        Ok(value) => Ok(Zeroizing::new(value)),
         Err(error) => {
             let mut invalid = error.into_bytes();
             invalid.zeroize();
@@ -297,7 +322,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-fn parse_query(query: &str) -> Result<std::collections::HashMap<String, String>> {
+fn parse_query(query: &str) -> Result<std::collections::HashMap<String, Zeroizing<String>>> {
     let mut params = std::collections::HashMap::new();
     if query.is_empty() {
         return Ok(params);
@@ -311,8 +336,16 @@ fn parse_query(query: &str) -> Result<std::collections::HashMap<String, String>>
             None => (pair, ""),
         };
         let key = percent_decode(key)?;
-        let value = percent_decode(&value.replace('+', " "))?;
-        if params.insert(key, value).is_some() {
+        let value = if key.as_str() == "secret" {
+            if value.contains('+') {
+                return Err(anyhow!("invalid '+' in otpauth secret"));
+            }
+            percent_decode(value)?
+        } else {
+            let normalized = Zeroizing::new(value.replace('+', " "));
+            percent_decode(&normalized)?
+        };
+        if params.insert(key.to_string(), value).is_some() {
             return Err(anyhow!("duplicate query parameter"));
         }
     }
@@ -331,7 +364,7 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
     let mut params = parse_query(query)?;
 
     let secret = match params.remove("secret") {
-        Some(secret) => decode_base32(&secret)?,
+        Some(secret) => decode_base32(secret.as_str())?,
         None => return Err(anyhow!("missing 'secret' parameter in otpauth URI")),
     };
     let mut config = TotpConfig::new(secret);
@@ -349,15 +382,15 @@ pub fn parse_otpauth_uri(uri: &str) -> Result<TotpConfig> {
         config.period = period;
     }
     if let Some(algorithm) = params.remove("algorithm") {
-        config.algorithm = Algorithm::from_str_value(&algorithm)?;
+        config.algorithm = Algorithm::from_str_value(algorithm.as_str())?;
     }
 
-    let query_issuer = params.remove("issuer");
+    let query_issuer = params.remove("issuer").map(|value| value.to_string());
     let label_issuer = if let Some((issuer, account)) = label.split_once(':') {
         config.account = Some(account.to_string());
         Some(issuer.to_string())
     } else {
-        config.account = Some(label.clone());
+        config.account = Some(label.to_string());
         None
     };
     config.issuer = query_issuer.or(label_issuer);
@@ -384,6 +417,7 @@ pub fn hotp(secret: &[u8], counter: u64, digits: u32, algorithm: Algorithm) -> R
     algorithm.hotp(secret, counter, digits)
 }
 
+#[cfg(test)]
 pub fn totp_at(config: &TotpConfig, timestamp: u64) -> Result<String> {
     config.validate()?;
     let counter = timestamp / config.period;
@@ -628,5 +662,41 @@ mod tests {
         assert_eq!(remaining_seconds(30, 59).unwrap(), 1);
         assert_eq!(remaining_seconds(30, 60).unwrap(), 30);
         assert_eq!(remaining_seconds(30, 61).unwrap(), 29);
+    }
+
+    #[test]
+    fn otpauth_rejects_plus_duplicate_and_empty_query_parameters() {
+        for query in [
+            "secret=JBSWY3DPEHPK3PXP+JBSWY3DPEHPK3PXP",
+            "secret=JBSWY3DPEHPK3PXP&secret=JBSWY3DPEHPK3PXP",
+            "secret=JBSWY3DPEHPK3PXP&&issuer=x",
+            "secret=JBSWY3DPEHPK3PXP&",
+            "secret=JBSWY3DPEHPK3PXP&issuer=a&issuer=b",
+        ] {
+            let uri = format!("otpauth://totp/x?{query}");
+            assert!(parse_otpauth_uri(&uri).is_err(), "{query}");
+        }
+        let encoded = parse_otpauth_uri("otpauth://totp/x?secret=JBSWY3DPEHPK3PXP&issuer=a+b")
+            .expect("encoded space");
+        assert_eq!(encoded.issuer.as_deref(), Some("a b"));
+    }
+
+    #[test]
+    fn entries_reject_empty_service_and_invalid_secret() {
+        let mut entry = TotpEntry {
+            service: "   ".to_string(),
+            digits: 6,
+            period: 30,
+            algorithm: Algorithm::Sha1,
+            issuer: None,
+            account: None,
+            secret: vec![1],
+        };
+        assert!(entry.validate().is_err());
+        entry.service = "example".to_string();
+        entry.secret.clear();
+        assert!(entry.validate().is_err());
+        entry.secret = vec![1];
+        assert!(entry.totp_at(0).is_ok());
     }
 }

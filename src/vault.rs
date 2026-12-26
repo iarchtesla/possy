@@ -7,10 +7,12 @@ use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose, Engine as _};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 const MAGIC: &[u8; 8] = b"POSSYVLT";
@@ -19,6 +21,7 @@ const KDF_ID: u8 = 1;
 const KDF_VERSION: u8 = 0x13;
 const HEADER_LEN: usize = 54;
 const GCM_TAG_LEN: usize = 16;
+pub const MAX_VAULT_BYTES: usize = 4 * 1024 * 1024;
 const LEGACY_KDF: KdfParams = KdfParams {
     m_cost: 65_536,
     t_cost: 4,
@@ -38,7 +41,7 @@ impl Vault {
     pub fn validate(&self) -> Result<()> {
         let mut services = std::collections::HashSet::new();
         for credential in &self.credentials {
-            if credential.service.is_empty() {
+            if credential.service.trim().is_empty() {
                 return Err(anyhow!("service name must not be empty"));
             }
             if !services.insert(credential.service.as_str()) {
@@ -91,70 +94,146 @@ impl VaultKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefreshOutcome {
+    Unchanged,
+    Locked,
+    Updated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileFingerprint {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    mtime: i64,
+    #[cfg(unix)]
+    mtime_nsec: i64,
+    size: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileFingerprint {
+    fn from_metadata(metadata: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                size: metadata.len(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                size: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
+
 pub struct VaultGuard {
     pub vault: Vault,
     pub key_material: VaultKey,
     pub path: PathBuf,
+    pub is_legacy: bool,
+    pub(crate) fingerprint: Option<FileFingerprint>,
 }
 
 impl VaultGuard {
     pub fn init(path: &Path, master_password: &str) -> Result<()> {
         let _lock = FileLock::acquire(path)?;
-        if path.try_exists()? {
-            return Err(anyhow!("Vault already exists at {}", path.display()));
+        if let Some(metadata) = path_lstat(path)? {
+            return Err(existing_destination_error(path, &metadata));
         }
         let key_material = VaultKey::new_random(master_password)?;
         let vault = Vault::default();
         let bytes = encrypt_vault(&vault, &key_material)?;
-        atomic_write(path, &bytes, false)
+        let result = atomic_write(path, &bytes, false)?;
+        if let Some(error) = result.sync_error {
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn open(path: &Path, master_password: &str) -> Result<Self> {
-        if !is_regular_file(path)? {
-            return Err(anyhow!("Vault does not exist. Run 'possy init' first."));
+        match path_lstat(path)? {
+            None => return Err(anyhow!("Vault does not exist. Run 'possy init' first.")),
+            Some(metadata) if metadata.file_type().is_symlink() => {
+                return Err(anyhow!("refusing symlink vault path"));
+            }
+            Some(metadata) if !metadata.is_file() => {
+                return Err(anyhow!("vault is not a regular file"));
+            }
+            Some(_) => {}
         }
         let _lock = FileLock::acquire(path)?;
-        check_private_file(path)?;
-        let raw = fs::read(path).with_context(|| format!("read vault {}", path.display()))?;
-        let (vault, key_material, _) = read_vault_bytes(&raw, master_password)?;
+        let (raw, fingerprint) = read_private_file(path, MAX_VAULT_BYTES, "vault", false)?;
+        let (vault, key_material, is_legacy) = read_vault_bytes(&raw, master_password)?;
         Ok(Self {
             vault,
             key_material,
             path: path.to_path_buf(),
+            is_legacy,
+            fingerprint: Some(fingerprint),
         })
     }
 
-    pub fn refresh(&mut self) -> Result<()> {
-        let _lock = FileLock::acquire(&self.path)?;
-        let vault = self.read_current()?;
+    pub fn refresh_bounded(&mut self, timeout: Duration) -> Result<RefreshOutcome> {
+        let probe = probe_vault_fingerprint(&self.path)?;
+        if Some(probe) == self.fingerprint {
+            return Ok(RefreshOutcome::Unchanged);
+        }
+        let Some(_lock) = FileLock::acquire_timeout(&self.path, timeout)? else {
+            return Ok(RefreshOutcome::Locked);
+        };
+        let (vault, fingerprint) = self.read_current()?;
+        if Some(fingerprint) == self.fingerprint {
+            return Ok(RefreshOutcome::Unchanged);
+        }
         self.vault = vault;
-        Ok(())
+        self.fingerprint = Some(fingerprint);
+        Ok(RefreshOutcome::Updated)
     }
 
     pub fn mutate<F>(&mut self, update: F) -> Result<()>
     where
         F: FnOnce(&mut Vault) -> Result<()>,
     {
+        if self.is_legacy {
+            return Err(anyhow!(
+                "cannot modify a legacy vault in place; run 'possy migrate-legacy' first"
+            ));
+        }
         let _lock = FileLock::acquire(&self.path)?;
-        let mut vault = self.read_current()?;
+        let (mut vault, _) = self.read_current()?;
         update(&mut vault)?;
         vault.validate()?;
         let bytes = encrypt_vault(&vault, &self.key_material)?;
-        atomic_write(&self.path, &bytes, true)?;
+        let result = atomic_write(&self.path, &bytes, true)?;
         self.vault = vault;
+        self.fingerprint = Some(result.fingerprint);
+        if let Some(error) = result.sync_error {
+            return Err(error);
+        }
         Ok(())
     }
 
-    fn read_current(&self) -> Result<Vault> {
-        check_private_file(&self.path)?;
-        let raw =
-            fs::read(&self.path).with_context(|| format!("read vault {}", self.path.display()))?;
-        decrypt_vault_with_key(&raw, &self.key_material)
+    fn read_current(&self) -> Result<(Vault, FileFingerprint)> {
+        let (raw, fingerprint) = read_private_file(&self.path, MAX_VAULT_BYTES, "vault", false)?;
+        let vault = decrypt_vault_with_key(&raw, &self.key_material)?;
+        Ok((vault, fingerprint))
     }
 }
 
 fn read_vault_bytes(raw: &[u8], master_password: &str) -> Result<(Vault, VaultKey, bool)> {
-    if raw.first() == Some(&b'P') || raw.starts_with(MAGIC) {
+    if raw.starts_with(MAGIC) {
         let (vault, key_material) = read_encrypted_vault(raw, master_password)?;
         return Ok((vault, key_material, false));
     }
@@ -165,9 +244,9 @@ fn read_vault_bytes(raw: &[u8], master_password: &str) -> Result<(Vault, VaultKe
     if *first != b'{' {
         return Err(anyhow!("unrecognized vault format"));
     }
-    let vault = read_legacy_vault(raw, master_password)?;
-    let salt = legacy_salt(raw)?;
+    let (legacy, salt) = parse_legacy(raw)?;
     let key = crypto::derive_key(master_password, &salt, LEGACY_KDF)?;
+    let vault = decrypt_legacy_vault(legacy, &key)?;
     Ok((
         vault,
         VaultKey {
@@ -185,15 +264,7 @@ fn read_encrypted_vault(raw: &[u8], master_password: &str) -> Result<(Vault, Vau
         return Err(anyhow!("truncated encrypted vault"));
     }
     let key_material = VaultKey::from_password(master_password, header.salt, header.kdf)?;
-    let aad = &raw[..HEADER_LEN];
-    let ciphertext = &raw[HEADER_LEN..];
-    let plaintext = crypto::decrypt(&key_material.key, &header.nonce, aad, ciphertext)
-        .map_err(|_| incorrect_password_or_corrupted())?;
-    let vault: Vault = serde_json::from_slice(plaintext.as_slice())
-        .map_err(|_| incorrect_password_or_corrupted())?;
-    vault
-        .validate()
-        .map_err(|_| incorrect_password_or_corrupted())?;
+    let vault = decrypt_encrypted_payload(raw, &key_material, header)?;
     Ok((vault, key_material))
 }
 
@@ -269,6 +340,14 @@ fn header_bytes(header: Header) -> Vec<u8> {
 fn encrypt_vault(vault: &Vault, key_material: &VaultKey) -> Result<Vec<u8>> {
     vault.validate()?;
     let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(vault)?);
+    let max_plaintext = MAX_VAULT_BYTES
+        .checked_sub(HEADER_LEN + GCM_TAG_LEN)
+        .ok_or_else(|| anyhow!("invalid vault size limit"))?;
+    if plaintext.len() > max_plaintext {
+        return Err(anyhow!(
+            "vault exceeds maximum size of {MAX_VAULT_BYTES} bytes"
+        ));
+    }
     let nonce = crypto::random_array::<NONCE_LEN>()?;
     let aad = header_bytes(Header {
         kdf: key_material.kdf,
@@ -278,10 +357,36 @@ fn encrypt_vault(vault: &Vault, key_material: &VaultKey) -> Result<Vec<u8>> {
     let ciphertext = crypto::encrypt(&key_material.key, &nonce, &aad, plaintext.as_slice())?;
     let mut output = aad;
     output.extend_from_slice(&ciphertext);
+    if output.len() > MAX_VAULT_BYTES {
+        return Err(anyhow!(
+            "vault exceeds maximum size of {MAX_VAULT_BYTES} bytes"
+        ));
+    }
     Ok(output)
 }
 
+fn decrypt_encrypted_payload(raw: &[u8], key_material: &VaultKey, header: Header) -> Result<Vault> {
+    let aad = raw
+        .get(..HEADER_LEN)
+        .ok_or_else(|| anyhow!("truncated encrypted vault"))?;
+    let ciphertext = raw
+        .get(HEADER_LEN..)
+        .ok_or_else(|| anyhow!("truncated encrypted vault"))?;
+    if ciphertext.len() < GCM_TAG_LEN {
+        return Err(anyhow!("truncated encrypted vault"));
+    }
+    let plaintext = crypto::decrypt(&key_material.key, &header.nonce, aad, ciphertext)
+        .map_err(|_| incorrect_password_or_corrupted())?;
+    let vault: Vault = serde_json::from_slice(plaintext.as_slice())
+        .map_err(|_| incorrect_password_or_corrupted())?;
+    vault
+        .validate()
+        .map_err(|_| incorrect_password_or_corrupted())?;
+    Ok(vault)
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LegacyVault {
     master_key_hash: String,
     #[serde(default)]
@@ -291,6 +396,7 @@ struct LegacyVault {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LegacyCredential {
     service: String,
     username: String,
@@ -298,6 +404,7 @@ struct LegacyCredential {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LegacyTotpEntry {
     service: String,
     #[serde(default = "default_digits")]
@@ -330,18 +437,23 @@ fn legacy_json(raw: &[u8]) -> Result<LegacyVault> {
     Ok(json)
 }
 
-fn legacy_salt(raw: &[u8]) -> Result<[u8; SALT_LEN]> {
-    let json = legacy_json(raw)?;
+fn legacy_salt_from_hash(hash: &str) -> Result<[u8; SALT_LEN]> {
     let decoded = general_purpose::STANDARD
-        .decode(json.master_key_hash)
+        .decode(hash)
         .map_err(|_| anyhow!("invalid legacy vault salt"))?;
     decoded
         .try_into()
         .map_err(|_| anyhow!("invalid legacy vault salt length"))
 }
 
+fn parse_legacy(raw: &[u8]) -> Result<(LegacyVault, [u8; SALT_LEN])> {
+    let legacy = legacy_json(raw)?;
+    let salt = legacy_salt_from_hash(&legacy.master_key_hash)?;
+    Ok((legacy, salt))
+}
+
 fn decrypt_vault_with_key(raw: &[u8], key_material: &VaultKey) -> Result<Vault> {
-    if raw.first() == Some(&b'P') || raw.starts_with(MAGIC) {
+    if raw.starts_with(MAGIC) {
         let header = read_header(raw)?;
         if raw.len() < HEADER_LEN + GCM_TAG_LEN {
             return Err(anyhow!("truncated encrypted vault"));
@@ -349,16 +461,7 @@ fn decrypt_vault_with_key(raw: &[u8], key_material: &VaultKey) -> Result<Vault> 
         if header.salt != key_material.salt || header.kdf != key_material.kdf {
             return Err(incorrect_password_or_corrupted());
         }
-        let aad = &raw[..HEADER_LEN];
-        let ciphertext = &raw[HEADER_LEN..];
-        let plaintext = crypto::decrypt(&key_material.key, &header.nonce, aad, ciphertext)
-            .map_err(|_| incorrect_password_or_corrupted())?;
-        let vault: Vault = serde_json::from_slice(plaintext.as_slice())
-            .map_err(|_| incorrect_password_or_corrupted())?;
-        vault
-            .validate()
-            .map_err(|_| incorrect_password_or_corrupted())?;
-        return Ok(vault);
+        return decrypt_encrypted_payload(raw, key_material, header);
     }
     let first = raw
         .iter()
@@ -367,35 +470,30 @@ fn decrypt_vault_with_key(raw: &[u8], key_material: &VaultKey) -> Result<Vault> 
     if *first != b'{' {
         return Err(anyhow!("unrecognized vault format"));
     }
-    if legacy_salt(raw)? != key_material.salt {
+    let (legacy, salt) = parse_legacy(raw)?;
+    if salt != key_material.salt {
         return Err(incorrect_password_or_corrupted());
     }
-    decrypt_legacy_vault(legacy_json(raw)?, &key_material.key)
-}
-
-fn read_legacy_vault(raw: &[u8], master_password: &str) -> Result<Vault> {
-    let legacy = legacy_json(raw)?;
-    let salt = legacy_salt(raw)?;
-    let key = crypto::derive_key(master_password, &salt, LEGACY_KDF)?;
-    decrypt_legacy_vault(legacy, &key)
+    decrypt_legacy_vault(legacy, &key_material.key)
 }
 
 fn decrypt_legacy_vault(legacy: LegacyVault, key: &[u8; KEY_LEN]) -> Result<Vault> {
     let mut authenticated = false;
     let mut credentials = Vec::with_capacity(legacy.credentials.len());
     for credential in legacy.credentials {
-        let password = legacy_decrypt_string(key, &credential.encrypted_password)
+        let mut password = legacy_decrypt_string(key, &credential.encrypted_password)
             .map_err(|_| incorrect_password_or_corrupted())?;
         authenticated = true;
+        let password_value = std::mem::take(&mut *password);
         credentials.push(Credential {
             service: credential.service,
             username: credential.username,
-            password: password.to_string(),
+            password: password_value,
         });
     }
     let mut totps = Vec::with_capacity(legacy.totps.len());
     for entry in legacy.totps {
-        let secret = legacy_decrypt(key, &entry.encrypted_secret)
+        let mut secret = legacy_decrypt(key, &entry.encrypted_secret)
             .map_err(|_| incorrect_password_or_corrupted())?;
         authenticated = true;
         let converted = TotpEntry {
@@ -405,7 +503,7 @@ fn decrypt_legacy_vault(legacy: LegacyVault, key: &[u8; KEY_LEN]) -> Result<Vaul
             algorithm: entry.algorithm,
             issuer: entry.issuer,
             account: entry.account,
-            secret: secret.to_vec(),
+            secret: std::mem::take(&mut *secret),
         };
         totps.push(converted);
     }
@@ -422,15 +520,24 @@ fn decrypt_legacy_vault(legacy: LegacyVault, key: &[u8; KEY_LEN]) -> Result<Vaul
 }
 
 fn legacy_decrypt_string(key: &[u8; KEY_LEN], encoded: &str) -> Result<zeroize::Zeroizing<String>> {
-    let plaintext = legacy_decrypt(key, encoded)?;
-    let value = String::from_utf8(plaintext.to_vec()).map_err(|_| anyhow!("invalid UTF-8"))?;
-    Ok(zeroize::Zeroizing::new(value))
+    let mut plaintext = legacy_decrypt(key, encoded)?;
+    let bytes = std::mem::take(&mut *plaintext);
+    match String::from_utf8(bytes) {
+        Ok(value) => Ok(zeroize::Zeroizing::new(value)),
+        Err(error) => {
+            let mut invalid = error.into_bytes();
+            invalid.zeroize();
+            Err(anyhow!("invalid UTF-8"))
+        }
+    }
 }
 
 fn legacy_decrypt(key: &[u8; KEY_LEN], encoded: &str) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-    let combined = general_purpose::STANDARD
-        .decode(encoded)
-        .map_err(|_| anyhow!("invalid legacy ciphertext"))?;
+    let combined = zeroize::Zeroizing::new(
+        general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| anyhow!("invalid legacy ciphertext"))?,
+    );
     if combined.len() < NONCE_LEN + GCM_TAG_LEN {
         return Err(anyhow!("invalid legacy ciphertext length"));
     }
@@ -439,28 +546,28 @@ fn legacy_decrypt(key: &[u8; KEY_LEN], encoded: &str) -> Result<zeroize::Zeroizi
 }
 
 pub fn migrate_legacy(source: &Path, destination: &Path, master_password: &str) -> Result<()> {
-    if source == destination {
+    if source == destination || same_file(source, destination)? {
         return Err(anyhow!("source and destination must differ"));
     }
     let _lock = FileLock::acquire(destination)?;
-    if destination.try_exists()? {
-        return Err(anyhow!(
-            "destination vault already exists at {}",
-            destination.display()
-        ));
+    if let Some(metadata) = path_lstat(destination)? {
+        return Err(existing_destination_error(destination, &metadata));
     }
-    if !is_regular_file(source)? {
-        return Err(anyhow!("legacy vault does not exist: {}", source.display()));
-    }
-    let raw =
-        fs::read(source).with_context(|| format!("read legacy vault {}", source.display()))?;
+    let (source_file, raw, source_metadata) = read_legacy_source_for_migration(source)?;
     if raw.starts_with(MAGIC) || raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Err(anyhow!("source is not a legacy vault"));
     }
-    let vault = read_legacy_vault(&raw, master_password)?;
+    let (legacy, salt) = parse_legacy(&raw)?;
+    let key = crypto::derive_key(master_password, &salt, LEGACY_KDF)?;
+    let vault = decrypt_legacy_vault(legacy, &key)?;
+    repair_legacy_source_permissions(&source_file, source, &source_metadata)?;
     let key_material = VaultKey::new_random(master_password)?;
     let bytes = encrypt_vault(&vault, &key_material)?;
-    atomic_write(destination, &bytes, false)
+    let result = atomic_write(destination, &bytes, false)?;
+    if let Some(error) = result.sync_error {
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn expand_path(path: impl AsRef<Path>) -> Result<PathBuf> {
@@ -487,12 +594,23 @@ pub fn expand_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     ))
 }
 
+fn data_home_dir() -> Result<PathBuf> {
+    data_home_dir_from(std::env::var_os("XDG_DATA_HOME"))
+}
+
+fn data_home_dir_from(xdg_data_home: Option<OsString>) -> Result<PathBuf> {
+    match xdg_data_home {
+        Some(value) if !value.is_empty() => Ok(PathBuf::from(value)),
+        _ => Ok(home_dir()?.join(".local").join("share")),
+    }
+}
+
 pub fn default_vault_path() -> Result<PathBuf> {
-    let data_home = match std::env::var_os("XDG_DATA_HOME") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => home_dir()?.join(".local").join("share"),
-    };
-    Ok(data_home.join("possy").join("vault.enc"))
+    Ok(data_home_dir()?.join("possy").join("vault.enc"))
+}
+
+pub fn default_legacy_vault_path() -> Result<PathBuf> {
+    Ok(data_home_dir()?.join("rust-pass").join("vault.enc"))
 }
 
 pub fn home_dir() -> Result<PathBuf> {
@@ -512,31 +630,239 @@ pub fn resolve_vault_path(override_path: Option<&Path>) -> Result<PathBuf> {
     }
 }
 
-fn check_private_file(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(anyhow!("vault is not a regular file"));
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        None => Path::new("."),
+        Some(parent) if parent.as_os_str().is_empty() => Path::new("."),
+        Some(parent) => parent,
     }
-    #[cfg(unix)]
-    {
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o600);
-        fs::set_permissions(path, permissions)?;
+}
+
+fn path_lstat(path: &Path) -> Result<Option<Metadata>> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn existing_destination_error(path: &Path, metadata: &Metadata) -> anyhow::Error {
+    if metadata.file_type().is_symlink() {
+        return anyhow!("refusing symlink vault path: {}", path.display());
+    }
+    if !metadata.is_file() {
+        return anyhow!("refusing non-regular vault path: {}", path.display());
+    }
+    anyhow!("Vault already exists at {}", path.display())
+}
+
+#[cfg(unix)]
+fn check_owner(metadata: &Metadata, label: &str) -> Result<()> {
+    let euid = unsafe {
+        // SAFETY: `geteuid` takes no arguments, owns no memory, and cannot fail.
+        libc::geteuid()
+    };
+    if metadata.uid() != euid {
+        return Err(anyhow!("{label} is not owned by the current user"));
     }
     Ok(())
 }
 
-fn is_regular_file(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return Err(anyhow!("refusing symlink vault path"));
-            }
-            Ok(metadata.is_file())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
+#[cfg(unix)]
+fn check_private_mode(metadata: &Metadata, label: &str, path: &Path) -> Result<()> {
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(anyhow!(
+            "{label} permissions are too broad; run chmod 600 {}",
+            path.display()
+        ));
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_owner_only_file_mode(file: &File) -> Result<()> {
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+fn map_open_error(path: &Path, label: &str, error: io::Error) -> anyhow::Error {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return anyhow!("refusing symlink {label} path: {}", path.display());
+    }
+    if error.kind() == io::ErrorKind::NotFound {
+        return anyhow!("{label} does not exist: {}", path.display());
+    }
+    anyhow!(error).context(format!("open {label} {}", path.display()))
+}
+
+fn open_existing_file(path: &Path, label: &str) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    options
+        .open(path)
+        .map_err(|error| map_open_error(path, label, error))
+}
+
+fn validate_opened_private_file(
+    file: &File,
+    path: &Path,
+    label: &str,
+    repair_permissions: bool,
+) -> Result<Metadata> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(anyhow!("{label} is not a regular file: {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        check_owner(&metadata, label)?;
+        let mode = metadata.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            if repair_permissions {
+                set_owner_only_file_mode(file)?;
+            } else {
+                return Err(anyhow!(
+                    "{label} permissions are too broad; run chmod 600 {}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(metadata)
+}
+
+fn read_file_bounded(
+    file: &File,
+    path: &Path,
+    label: &str,
+    max_bytes: usize,
+    metadata: &Metadata,
+) -> Result<(Vec<u8>, FileFingerprint)> {
+    let limit = u64::try_from(max_bytes).map_err(|_| anyhow!("invalid size limit"))?;
+    if metadata.len() > limit {
+        return Err(anyhow!(
+            "{label} exceeds maximum size of {max_bytes} bytes: {}",
+            path.display()
+        ));
+    }
+    let capacity = usize::try_from(metadata.len())
+        .map_err(|_| anyhow!("invalid file size"))?
+        .min(max_bytes);
+    let mut raw = Vec::with_capacity(capacity);
+    file.take(limit + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read {label} {}", path.display()))?;
+    if raw.len() > max_bytes {
+        return Err(anyhow!(
+            "{label} exceeds maximum size of {max_bytes} bytes: {}",
+            path.display()
+        ));
+    }
+    let fingerprint = FileFingerprint::from_metadata(&file.metadata()?);
+    Ok((raw, fingerprint))
+}
+
+fn read_private_file(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    repair_permissions: bool,
+) -> Result<(Vec<u8>, FileFingerprint)> {
+    let file = open_existing_file(path, label)?;
+    let metadata = validate_opened_private_file(&file, path, label, repair_permissions)?;
+    read_file_bounded(&file, path, label, max_bytes, &metadata)
+}
+
+fn validate_legacy_source_file(file: &File, path: &Path) -> Result<Metadata> {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(anyhow!(
+            "legacy vault is not a regular file: {}",
+            path.display()
+        ));
+    }
+    #[cfg(unix)]
+    check_owner(&metadata, "legacy vault")?;
+    Ok(metadata)
+}
+
+fn read_legacy_source_for_migration(path: &Path) -> Result<(File, Vec<u8>, Metadata)> {
+    let file = open_existing_file(path, "legacy vault")?;
+    let metadata = validate_legacy_source_file(&file, path)?;
+    let (raw, _) = read_file_bounded(&file, path, "legacy vault", MAX_VAULT_BYTES, &metadata)?;
+    Ok((file, raw, metadata))
+}
+
+fn repair_legacy_source_permissions(file: &File, path: &Path, metadata: &Metadata) -> Result<()> {
+    #[cfg(unix)]
+    if metadata.permissions().mode() & 0o077 != 0 {
+        set_owner_only_file_mode(file)
+            .with_context(|| format!("repair legacy vault permissions {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path, metadata);
+    Ok(())
+}
+
+fn probe_vault_fingerprint(path: &Path) -> Result<FileFingerprint> {
+    let file = open_existing_file(path, "vault")?;
+    let metadata = validate_opened_private_file(&file, path, "vault", false)?;
+    let limit = u64::try_from(MAX_VAULT_BYTES).map_err(|_| anyhow!("invalid size limit"))?;
+    if metadata.len() > limit {
+        return Err(anyhow!(
+            "vault exceeds maximum size of {MAX_VAULT_BYTES} bytes: {}",
+            path.display()
+        ));
+    }
+    Ok(FileFingerprint::from_metadata(&metadata))
+}
+
+fn same_file(source: &Path, destination: &Path) -> Result<bool> {
+    let (Some(source_meta), Some(destination_meta)) =
+        (path_lstat(source)?, path_lstat(destination)?)
+    else {
+        return Ok(false);
+    };
+    #[cfg(unix)]
+    {
+        Ok(source_meta.dev() == destination_meta.dev()
+            && source_meta.ino() == destination_meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let source_canonical = fs::canonicalize(source)?;
+        let destination_canonical = fs::canonicalize(destination)?;
+        Ok(source_canonical == destination_canonical)
+    }
+}
+
+#[cfg(unix)]
+fn open_private_directory(path: &Path) -> Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_DIRECTORY);
+    options
+        .open(path)
+        .map_err(|error| map_open_error(path, "vault directory", error))
+}
+
+#[cfg(unix)]
+fn validate_private_directory(file: &File, path: &Path) -> Result<()> {
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() {
+        return Err(anyhow!("vault parent is not a regular directory"));
+    }
+    check_owner(&metadata, "vault directory")?;
+    if metadata.permissions().mode() & 0o077 != 0 {
+        return Err(anyhow!(
+            "vault directory permissions are too broad; run chmod 700 {}",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_private_dir(path: &Path) -> Result<()> {
@@ -552,14 +878,11 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
             }
             #[cfg(unix)]
             {
-                let mode = metadata.permissions().mode() & 0o777;
-                if mode & 0o077 != 0 {
-                    return Err(anyhow!(
-                        "vault directory permissions are too broad; run chmod 700 {}",
-                        directory.display()
-                    ));
-                }
+                let file = open_private_directory(directory)?;
+                validate_private_directory(&file, directory)?;
             }
+            #[cfg(not(unix))]
+            let _ = metadata;
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             #[cfg(unix)]
@@ -567,9 +890,14 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
                 let mut builder = fs::DirBuilder::new();
                 builder.recursive(true).mode(0o700);
                 builder.create(directory)?;
-                let mut permissions = fs::metadata(directory)?.permissions();
-                permissions.set_mode(0o700);
-                fs::set_permissions(directory, permissions)?;
+                let file = open_private_directory(directory)?;
+                let metadata = file.metadata()?;
+                if !metadata.is_dir() {
+                    return Err(anyhow!("vault parent is not a regular directory"));
+                }
+                check_owner(&metadata, "vault directory")?;
+                file.set_permissions(fs::Permissions::from_mode(0o700))?;
+                validate_private_directory(&file, directory)?;
             }
             #[cfg(not(unix))]
             fs::create_dir_all(directory)?;
@@ -580,70 +908,150 @@ fn ensure_private_dir(path: &Path) -> Result<()> {
 }
 
 pub struct FileLock {
-    #[cfg(unix)]
-    file: std::fs::File,
+    file: File,
 }
 
 impl FileLock {
     pub fn acquire(vault_path: &Path) -> Result<Self> {
-        let parent = vault_path.parent().unwrap_or_else(|| Path::new("."));
-        ensure_private_dir(parent)?;
-        let file_name = vault_path
-            .file_name()
-            .ok_or_else(|| anyhow!("vault path has no file name"))?;
-        let mut lock_name = OsString::from(file_name);
-        lock_name.push(".lock");
-        let lock_path = parent.join(lock_name);
-        if let Ok(metadata) = fs::symlink_metadata(&lock_path) {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(anyhow!("invalid vault lockfile"));
-            }
-        }
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create(true);
+        let file = open_lock_file(vault_path)?;
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(&lock_path)?;
+        flock_blocking(&file)?;
+        Ok(Self { file })
+    }
+
+    pub fn acquire_timeout(vault_path: &Path, timeout: Duration) -> Result<Option<Self>> {
+        let file = open_lock_file(vault_path)?;
         #[cfg(unix)]
         {
-            let mut permissions = file.metadata()?.permissions();
-            permissions.set_mode(0o600);
-            fs::set_permissions(&lock_path, permissions)?;
-            let result = unsafe {
-                // SAFETY: `file` owns a valid descriptor; `flock` retains no pointers.
-                libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX)
-            };
-            if result != 0 {
-                return Err(io::Error::last_os_error().into());
+            if flock_timeout(&file, timeout)? {
+                Ok(Some(Self { file }))
+            } else {
+                Ok(None)
             }
         }
-        Ok(Self { file })
+        #[cfg(not(unix))]
+        {
+            let _ = timeout;
+            Ok(Some(Self { file }))
+        }
+    }
+}
+
+fn open_lock_file(vault_path: &Path) -> Result<File> {
+    let parent = parent_dir(vault_path);
+    ensure_private_dir(parent)?;
+    let file_name = vault_path
+        .file_name()
+        .ok_or_else(|| anyhow!("vault path has no file name"))?;
+    let mut lock_name = OsString::from(file_name);
+    lock_name.push(".lock");
+    let lock_path = parent.join(lock_name);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    options
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK);
+    let file = options
+        .open(&lock_path)
+        .map_err(|error| map_open_error(&lock_path, "vault lockfile", error))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(anyhow!("invalid vault lockfile"));
+    }
+    #[cfg(unix)]
+    {
+        check_owner(&metadata, "vault lockfile")?;
+        check_private_mode(&metadata, "vault lockfile", &lock_path)?;
+        set_owner_only_file_mode(&file)?;
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn flock_blocking(file: &File) -> Result<()> {
+    loop {
+        let result = unsafe {
+            // SAFETY: `file` owns a valid descriptor; `flock` retains no pointers.
+            libc::flock(std::os::fd::AsRawFd::as_raw_fd(file), libc::LOCK_EX)
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(error.into());
+    }
+}
+
+#[cfg(unix)]
+fn flock_timeout(file: &File, timeout: Duration) -> Result<bool> {
+    let start = Instant::now();
+    loop {
+        let result = unsafe {
+            // SAFETY: `file` owns a valid descriptor; `flock` retains no pointers.
+            libc::flock(
+                std::os::fd::AsRawFd::as_raw_fd(file),
+                libc::LOCK_EX | libc::LOCK_NB,
+            )
+        };
+        if result == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock
+            || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+        {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Ok(false);
+            }
+            std::thread::sleep((timeout - elapsed).min(Duration::from_millis(10)));
+            continue;
+        }
+        return Err(error.into());
     }
 }
 
 impl Drop for FileLock {
     fn drop(&mut self) {
         #[cfg(unix)]
-        unsafe {
-            // SAFETY: `self.file` still owns its descriptor; `flock` retains no pointers.
-            let _ = libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.file), libc::LOCK_UN);
+        loop {
+            let result = unsafe {
+                // SAFETY: `self.file` still owns its descriptor; `flock` retains no pointers.
+                libc::flock(std::os::fd::AsRawFd::as_raw_fd(&self.file), libc::LOCK_UN)
+            };
+            if result == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
         }
     }
 }
 
 pub struct TempFile {
     path: PathBuf,
-    file: fs::File,
+    file: File,
     published: bool,
 }
 
 impl TempFile {
     fn create(destination: &Path) -> Result<Self> {
-        let parent = destination.parent().unwrap_or_else(|| Path::new("."));
+        let parent = parent_dir(destination);
         let file_name = destination
             .file_name()
             .ok_or_else(|| anyhow!("destination has no file name"))?;
-        let suffix = crypto::random_array::<8>()?
+        let random = crypto::random_array::<8>()?;
+        let suffix = random
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
@@ -655,13 +1063,20 @@ impl TempFile {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
-        options.mode(0o600);
-        let file = options.open(&path)?;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        let file = options
+            .open(&path)
+            .map_err(|error| map_open_error(&path, "temporary vault file", error))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(anyhow!("temporary vault file is not a regular file"));
+        }
         #[cfg(unix)]
         {
-            let mut permissions = file.metadata()?.permissions();
-            permissions.set_mode(0o600);
-            fs::set_permissions(&path, permissions)?;
+            check_owner(&metadata, "temporary vault file")?;
+            set_owner_only_file_mode(&file)?;
         }
         Ok(Self {
             path,
@@ -679,30 +1094,34 @@ impl Drop for TempFile {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+struct AtomicWriteResult {
+    fingerprint: FileFingerprint,
+    sync_error: Option<anyhow::Error>,
+}
+
+fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<AtomicWriteResult> {
+    let parent = parent_dir(path);
     ensure_private_dir(parent)?;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_file() {
-                return Err(anyhow!("refusing to replace non-regular vault"));
-            }
-            if !replace {
-                return Err(anyhow!("Vault already exists at {}", path.display()));
-            }
+    if let Some(metadata) = path_lstat(path)? {
+        if metadata.file_type().is_symlink() {
+            return Err(anyhow!("refusing symlink vault path: {}", path.display()));
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+        if !metadata.is_file() {
+            return Err(anyhow!("refusing to replace non-regular vault"));
+        }
+        #[cfg(unix)]
+        {
+            check_owner(&metadata, "vault")?;
+            check_private_mode(&metadata, "vault", path)?;
+        }
+        if !replace {
+            return Err(anyhow!("Vault already exists at {}", path.display()));
+        }
     }
     let mut temporary = TempFile::create(path)?;
     temporary.file.write_all(bytes)?;
     temporary.file.sync_all()?;
-    #[cfg(unix)]
-    {
-        let mut permissions = temporary.file.metadata()?.permissions();
-        permissions.set_mode(0o600);
-        fs::set_permissions(&temporary.path, permissions)?;
-    }
+    let fingerprint = FileFingerprint::from_metadata(&temporary.file.metadata()?);
     if replace {
         fs::rename(&temporary.path, path)?;
     } else {
@@ -710,11 +1129,21 @@ fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         fs::remove_file(&temporary.path)?;
     }
     temporary.published = true;
+    let sync_error = sync_directory(parent).err();
+    Ok(AtomicWriteResult {
+        fingerprint,
+        sync_error,
+    })
+}
+
+fn sync_directory(parent: &Path) -> Result<()> {
     #[cfg(unix)]
     {
-        let directory = fs::File::open(parent)?;
+        let directory = open_private_directory(parent)?;
         directory.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
 }
 
@@ -729,6 +1158,52 @@ mod tests {
         combined.extend_from_slice(&nonce);
         combined.extend_from_slice(&ciphertext);
         general_purpose::STANDARD.encode(combined)
+    }
+
+    #[cfg(unix)]
+    fn private_tempdir() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("tempdir");
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).expect("chmod");
+        directory
+    }
+
+    fn test_vault_guard(path: PathBuf, vault: Vault, key: [u8; KEY_LEN]) -> VaultGuard {
+        let key_material = VaultKey {
+            key: zeroize::Zeroizing::new(key),
+            salt: [0_u8; SALT_LEN],
+            kdf: KdfParams::default(),
+        };
+        let bytes = encrypt_vault(&vault, &key_material).expect("encrypt");
+        let result = atomic_write(&path, &bytes, false).expect("write test vault");
+        VaultGuard {
+            vault,
+            key_material,
+            path,
+            is_legacy: false,
+            fingerprint: Some(result.fingerprint),
+        }
+    }
+
+    #[test]
+    fn parent_dir_maps_bare_and_empty_components() {
+        assert_eq!(parent_dir(Path::new("vault.enc")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("./vault.enc")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("dir/vault.enc")), Path::new("dir"));
+    }
+
+    #[test]
+    fn data_home_and_default_paths_use_xdg_when_set() {
+        let xdg = PathBuf::from("/tmp/custom-data-home");
+        let resolved = data_home_dir_from(Some(xdg.as_os_str().to_os_string())).unwrap();
+        assert_eq!(resolved, xdg);
+        let defaults = data_home_dir_from(None).unwrap();
+        assert!(defaults.ends_with(PathBuf::from(".local").join("share")));
+        assert!(defaults
+            .join("rust-pass")
+            .join("vault.enc")
+            .ends_with("vault.enc"));
+        assert!(data_home_dir_from(Some(OsString::new())).is_ok());
     }
 
     #[test]
@@ -797,15 +1272,42 @@ mod tests {
         let destination = directory.path().join("vault.enc");
         let source_bytes = serde_json::to_vec_pretty(&legacy_json).unwrap();
         fs::write(&source, &source_bytes).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(unix)]
+        {
+            let alias = directory.path().join("legacy-alias.json");
+            fs::hard_link(&source, &alias).unwrap();
+            assert!(migrate_legacy(&source, &alias, master).is_err());
+            assert_eq!(fs::read(&source).unwrap(), source_bytes);
+        }
 
-        let opened = VaultGuard::open(&source, master).expect("open legacy");
+        let mut opened = VaultGuard::open(&source, master).expect("open legacy");
+        assert!(opened.is_legacy);
         assert_eq!(opened.vault.credentials.len(), 1);
+        assert!(opened.mutate(|_| Ok(())).is_err());
         drop(opened);
+        assert_eq!(fs::read(&source).unwrap(), source_bytes);
 
+        #[cfg(unix)]
+        {
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(VaultGuard::open(&source, master).is_err());
+            assert_eq!(
+                fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+        }
         migrate_legacy(&source, &destination, master).expect("migrate");
         assert_eq!(fs::read(&source).unwrap(), source_bytes);
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(&source).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         assert!(destination.exists());
         let migrated = VaultGuard::open(&destination, master).expect("open migrated");
+        assert!(!migrated.is_legacy);
         assert_eq!(migrated.vault.credentials[0].password, "legacy-password");
         let totp = &migrated.vault.totps[0];
         assert_eq!(totp.digits, 8);
@@ -820,5 +1322,192 @@ mod tests {
         let destination_before = fs::read(&destination).unwrap();
         assert!(VaultGuard::open(&source, "wrong").is_err());
         assert_eq!(fs::read(&destination).unwrap(), destination_before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_vault_io_rejects_symlinks_broad_modes_fifos_and_oversized_files() {
+        use std::os::unix::ffi::OsStrExt;
+        let directory = private_tempdir();
+        let path = directory.path().join("vault.bin");
+        fs::write(&path, b"data").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = read_private_file(&path, MAX_VAULT_BYTES, "vault", false).unwrap_err();
+        assert!(error.to_string().contains("too broad"), "{error}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let repaired = directory.path().join("repair.bin");
+        fs::write(&repaired, b"data").unwrap();
+        fs::set_permissions(&repaired, fs::Permissions::from_mode(0o644)).unwrap();
+        let (raw, _) = read_private_file(&repaired, MAX_VAULT_BYTES, "vault", true).unwrap();
+        assert_eq!(raw, b"data");
+        assert_eq!(
+            fs::metadata(&repaired).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link = directory.path().join("link.bin");
+        std::os::unix::fs::symlink(&repaired, &link).unwrap();
+        assert!(read_private_file(&link, MAX_VAULT_BYTES, "vault", false).is_err());
+        assert_eq!(fs::read(&repaired).unwrap(), b"data");
+
+        let fifo_lock = directory.path().join("lockvault.lock");
+        let c_path = std::ffi::CString::new(fifo_lock.as_os_str().as_bytes()).unwrap();
+        let result = unsafe {
+            // SAFETY: `c_path` is a valid NUL-terminated path string for the call duration.
+            libc::mkfifo(c_path.as_ptr(), 0o600)
+        };
+        assert_eq!(result, 0);
+        let lock_vault = directory.path().join("lockvault");
+        assert!(FileLock::acquire(&lock_vault).is_err());
+
+        let oversized = directory.path().join("oversized");
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&oversized)
+            .unwrap();
+        file.set_len((MAX_VAULT_BYTES + 1) as u64).unwrap();
+        assert!(read_private_file(&oversized, MAX_VAULT_BYTES, "vault", false).is_err());
+    }
+
+    #[test]
+    fn bounded_refresh_skips_unchanged_locks_deferred_and_reads_updates() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let path = directory.path().join("vault.enc");
+        let key = [7_u8; KEY_LEN];
+        let mut guard = test_vault_guard(path.clone(), Vault::default(), key);
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Unchanged
+        );
+
+        let held = FileLock::acquire(&path).unwrap();
+        let mut externally_updated = Vault::default();
+        externally_updated.credentials.push(Credential {
+            service: "one".into(),
+            username: "user".into(),
+            password: "pass".into(),
+        });
+        let external_bytes = encrypt_vault(&externally_updated, &guard.key_material).unwrap();
+        let write = atomic_write(&path, &external_bytes, true).unwrap();
+        assert!(write.sync_error.is_none());
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Locked
+        );
+        assert_eq!(
+            guard.refresh_bounded(Duration::from_millis(20)).unwrap(),
+            RefreshOutcome::Locked
+        );
+        drop(held);
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Updated
+        );
+        assert_eq!(guard.vault.credentials.len(), 1);
+        assert_eq!(guard.vault.credentials[0].service, "one");
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Unchanged
+        );
+
+        guard
+            .mutate(|vault| {
+                vault.credentials.push(Credential {
+                    service: "two".into(),
+                    username: "user".into(),
+                    password: "pass".into(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(guard.vault.credentials.len(), 2);
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Unchanged
+        );
+
+        let mut updated = Vault::default();
+        updated.credentials.push(Credential {
+            service: "three".into(),
+            username: "user".into(),
+            password: "pass".into(),
+        });
+        let bytes = encrypt_vault(&updated, &guard.key_material).unwrap();
+        let result = atomic_write(&path, &bytes, true).unwrap();
+        assert!(result.sync_error.is_none());
+        assert_eq!(
+            guard.refresh_bounded(Duration::ZERO).unwrap(),
+            RefreshOutcome::Updated
+        );
+        assert_eq!(guard.vault.credentials.len(), 1);
+        assert_eq!(guard.vault.credentials[0].service, "three");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn flock_retries_eintr_and_acquires_after_signal() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+        extern "C" fn on_usr1(_: libc::c_int) {
+            INTERRUPTED.store(true, Ordering::SeqCst);
+        }
+        let directory = private_tempdir();
+        let vault = directory.path().join("vault.enc");
+        let mut action: libc::sigaction = unsafe {
+            // SAFETY: zeroed sigaction is a valid initializer before fields are set.
+            std::mem::zeroed()
+        };
+        action.sa_sigaction = on_usr1 as *const () as libc::sighandler_t;
+        unsafe {
+            // SAFETY: `action` is initialized and `old` receives the previous disposition.
+            libc::sigemptyset(&mut action.sa_mask);
+            action.sa_flags = 0;
+            let mut old: libc::sigaction = std::mem::zeroed();
+            assert_eq!(libc::sigaction(libc::SIGUSR1, &action, &mut old), 0);
+            std::ptr::write(std::ptr::addr_of_mut!(action), old);
+        }
+        let previous = action;
+        let signaler_done = Arc::new(AtomicBool::new(false));
+        let main_thread = unsafe {
+            // SAFETY: `pthread_self` returns the calling thread identifier.
+            libc::pthread_self()
+        };
+        let done = Arc::clone(&signaler_done);
+        let signaler = std::thread::spawn(move || {
+            while !done.load(Ordering::SeqCst) {
+                unsafe {
+                    // SAFETY: `main_thread` identifies the live main test thread.
+                    libc::pthread_kill(main_thread, libc::SIGUSR1);
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let holder = std::thread::spawn({
+            let vault = vault.clone();
+            move || {
+                let lock = FileLock::acquire(&vault).expect("holder lock");
+                std::thread::sleep(Duration::from_millis(80));
+                drop(lock);
+            }
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        let acquired = FileLock::acquire(&vault);
+        signaler_done.store(true, Ordering::SeqCst);
+        signaler.join().unwrap();
+        holder.join().unwrap();
+        assert!(acquired.is_ok());
+        unsafe {
+            // SAFETY: restores the saved previous SIGUSR1 disposition.
+            libc::sigaction(libc::SIGUSR1, &previous, std::ptr::null_mut());
+        }
     }
 }
