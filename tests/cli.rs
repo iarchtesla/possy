@@ -461,6 +461,38 @@ fn clipboard_wayland_receives_secret_on_stdin_not_arguments() {
         assert!(output.status.success(), "{}", rendered(&output));
         assert_eq!(fs::read_to_string(&fallback_capture).unwrap(), SECRET);
 
+        let wl_copy = fallback_directory.path().join("wl-copy");
+        let started = fallback_directory.path().join("started");
+        fs::write(
+            &wl_copy,
+            "#!/bin/sh\n/bin/cat >/dev/null\n: > \"$STARTED_FILE\"\nexec /bin/sleep 5\n",
+        )
+        .unwrap();
+        fs::set_permissions(&wl_copy, fs::Permissions::from_mode(0o755)).unwrap();
+        let timeout_capture = fallback_directory.path().join("captured-timeout");
+        let mut child = Command::new(env!("CARGO_BIN_EXE_possy"))
+            .arg("--vault-path")
+            .arg(&vault)
+            .args(["get", "github", "--copy"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .env("WAYLAND_DISPLAY", "wayland-test")
+            .env("DISPLAY", ":0")
+            .env("PATH", fallback_directory.path())
+            .env("CAPTURE_FILE", &timeout_capture)
+            .env("STARTED_FILE", &started)
+            .spawn()
+            .unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(format!("{MASTER}\n").as_bytes()).unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{}", rendered(&output));
+        assert!(started.exists());
+        assert_eq!(fs::read_to_string(&timeout_capture).unwrap(), SECRET);
+        fs::remove_file(&wl_copy).unwrap();
+
         fs::write(
             &xclip,
             "#!/bin/sh\n/bin/echo 'xclip backend failed' >&2\nexit 1\n",
@@ -487,6 +519,104 @@ fn clipboard_wayland_receives_secret_on_stdin_not_arguments() {
         let message = rendered(&output);
         assert!(message.contains("xclip backend failed"), "{message}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn clipboard_copy_releases_vault_lock_before_helper_runs() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let (_directory, vault) = initialized();
+    succeed(run(
+        &vault,
+        &["add", "github", "alice", SECRET],
+        &format!("{MASTER}\n"),
+    ));
+    let helper_directory = tempfile::tempdir().unwrap();
+    fs::set_permissions(helper_directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let started = helper_directory.path().join("started");
+    let release = helper_directory.path().join("release");
+    let script = helper_directory.path().join("wl-copy");
+    fs::write(
+        &script,
+        "#!/bin/sh\n/bin/cat >/dev/null\n: > \"$STARTED_FILE\"\ni=0\nwhile [ ! -e \"$RELEASE_FILE\" ] && [ \"$i\" -lt 25 ]; do /bin/sleep 0.02; i=$((i+1)); done\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = helper_directory.path().as_os_str().to_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_possy"))
+        .arg("--vault-path")
+        .arg(&vault)
+        .args(["get", "github", "--copy"])
+        .env("DISPLAY", "")
+        .env("WAYLAND_DISPLAY", "wayland-test")
+        .env("PATH", path)
+        .env("STARTED_FILE", &started)
+        .env("RELEASE_FILE", &release)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(format!("{MASTER}\n").as_bytes()).unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if started.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("copy exited before clipboard helper started: {status}");
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for clipboard helper");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(vault.with_file_name("vault.enc.lock"))
+        .unwrap();
+    let lock_result = unsafe {
+        // SAFETY: `lock_file` owns a valid descriptor and `flock` retains no pointers.
+        libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+    };
+    let lock_errno = if lock_result == 0 {
+        0
+    } else {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(-1)
+    };
+    if lock_result == 0 {
+        unsafe {
+            // SAFETY: `lock_file` still owns the descriptor acquired above.
+            libc::flock(lock_file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    fs::write(&release, b"").unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for clipboard copy");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(
+        lock_result, 0,
+        "clipboard helper ran while vault lock was held: errno={lock_errno}"
+    );
+    assert!(status.success(), "copy exited with {status}");
 }
 
 #[test]
@@ -997,6 +1127,13 @@ mod pty {
             })
         }
 
+        fn spawn_configured(vault: &Path, configure: impl FnOnce(&mut Command)) -> Self {
+            Self::spawn_program(env!("CARGO_BIN_EXE_possy"), |command| {
+                command.arg("--vault-path").arg(vault);
+                configure(command);
+            })
+        }
+
         fn spawn_args(vault: &Path, args: &[&str]) -> Self {
             Self::spawn_program(env!("CARGO_BIN_EXE_possy"), |command| {
                 command.arg("--vault-path").arg(vault).args(args);
@@ -1219,9 +1356,67 @@ mod pty {
         session.wait_for(b"Enter master password: ", Duration::from_secs(20));
         session.wait_for_raw(Duration::from_secs(20));
         session.send(format!("{MASTER}\n").as_bytes());
-        session.wait_for(b"possy", Duration::from_secs(20));
+        session.wait_for(b"Password Manager", Duration::from_secs(20));
         session.wait_for_raw(Duration::from_secs(20));
         session
+    }
+
+    #[test]
+    fn tui_authenticator_copy_returns_to_event_loop_with_detached_helper() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, vault) = initialized();
+        succeed(run(
+            &vault,
+            &["otp-add", "github", "--secret", TOTP_SECRET],
+            &format!("{MASTER}\n"),
+        ));
+        let helper_directory = tempfile::tempdir().unwrap();
+        fs::set_permissions(helper_directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let pid_file = helper_directory.path().join("helper.pid");
+        let script = helper_directory.path().join("wl-copy");
+        fs::write(
+            &script,
+            "#!/bin/sh\n/bin/cat >/dev/null\n/bin/sleep 5 &\nprintf '%s\\n' \"$!\" > \"$CLIPBOARD_PID_FILE\"\nexit 0\n",
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = helper_directory.path().as_os_str().to_os_string();
+        path.push(":");
+        path.push(std::env::var_os("PATH").unwrap_or_default());
+        let mut session = Session::spawn_configured(&vault, |command| {
+            command
+                .env("WAYLAND_DISPLAY", "wayland-test")
+                .env("DISPLAY", "")
+                .env("PATH", &path)
+                .env("CLIPBOARD_PID_FILE", &pid_file);
+        });
+        session.wait_for(b"Enter master password: ", Duration::from_secs(20));
+        session.wait_for_raw(Duration::from_secs(20));
+        session.send(format!("{MASTER}\n").as_bytes());
+        session.wait_for(b"Password Manager", Duration::from_secs(20));
+        session.wait_for_raw(Duration::from_secs(20));
+        session.send(b"2");
+        session.wait_for(b"TOTP entries", Duration::from_secs(20));
+        let offset = session.output.len();
+        session.send(b"c");
+        session.wait_for_from(offset, b"copied", Duration::from_secs(3));
+        let (status, output) = {
+            session.send(b"q");
+            session.wait_exit(Duration::from_secs(10))
+        };
+        if let Ok(pid) = fs::read_to_string(&pid_file)
+            .unwrap_or_default()
+            .trim()
+            .parse::<i32>()
+        {
+            unsafe {
+                // SAFETY: `pid` is the detached helper recorded by the fixture script.
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+        assert!(status.success(), "{:?}", String::from_utf8_lossy(&output));
+        assert!(contains_bytes(&output, b"Vault locked."));
+        assert!(!contains_bytes(&output, TOTP_SECRET.as_bytes()));
     }
 
     #[test]
@@ -1264,7 +1459,7 @@ mod pty {
         session.wait_for(b"Enter master password: ", Duration::from_secs(20));
         session.wait_for_raw(Duration::from_secs(20));
         session.send(format!("{MASTER}\n").as_bytes());
-        session.wait_for(b"possy", Duration::from_secs(20));
+        session.wait_for(b"Password Manager", Duration::from_secs(20));
         session.wait_for_raw(Duration::from_secs(20));
         let pid = fs::read_to_string(&pid_file)
             .expect("read pid")
@@ -1284,7 +1479,7 @@ mod pty {
         let offset = session.output.len();
         session.send(b"fg\n");
         session.wait_for_from(offset, b"\x1b[?1049h", Duration::from_secs(20));
-        session.wait_for_from(offset, b"possy", Duration::from_secs(20));
+        session.wait_for_from(offset, b"Password Manager", Duration::from_secs(20));
         session.wait_for_raw(Duration::from_secs(20));
         let offset = session.output.len();
         session.send(b"q");

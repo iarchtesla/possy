@@ -27,6 +27,23 @@ const MAX_PENDING_INPUT: usize = 4096;
 const INPUT_LIMIT: usize = 4096;
 const FILTER_LIMIT: usize = 128;
 const FIELD_LABEL_WIDTH: usize = 10;
+const HUB_HORIZONTAL_MARGIN: usize = 2;
+const HUB_CARD_GAP: usize = 2;
+const HUB_SIDE_BY_SIDE_MIN_WIDTH: usize = 56;
+const HUB_CARD_MAX_WIDTH: usize = 34;
+const HUB_STACKED_CARD_MAX_WIDTH: usize = 46;
+const HUB_CARD_HEIGHT: usize = 3;
+const HUB_LOGO_CARD_GAP: usize = 2;
+const HUB_LOGO_MIN_PADDING: usize = 2;
+const HUB_LOGO_WIDTH: usize = 34;
+const HUB_LOGO_MIN_WIDTH: usize = HUB_LOGO_WIDTH + HUB_HORIZONTAL_MARGIN * 2;
+const HUB_LOGO_ROWS: [&str; 5] = [
+    "█▀▀▀▀▄ ▄▀▀▀▀▄ ▄▀▀▀▀▀ ▄▀▀▀▀▀ █    █",
+    "█    █ █    █ ▀▄▄▄▄  ▀▄▄▄▄  █    █",
+    "█    █ █    █      █      █ █    █",
+    "█▀▀▀▀   ▀▀▀▀  ▀▀▀▀▀  ▀▀▀▀▀   ▀▀▀▀█",
+    "▀                            ▀▀▀▀ ",
+];
 const TERMINAL_SIGNALS: [libc::c_int; 7] = [
     libc::SIGINT,
     libc::SIGTERM,
@@ -693,32 +710,222 @@ impl PendingInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorMode {
+    TrueColor,
+    Indexed,
+}
+
+impl ColorMode {
+    fn detect() -> Self {
+        Self::from_colorterm(std::env::var("COLORTERM").ok().as_deref())
+    }
+
+    fn from_colorterm(value: Option<&str>) -> Self {
+        let value = value.map(str::trim);
+        if value.is_some_and(|value| {
+            value.eq_ignore_ascii_case("truecolor") || value.eq_ignore_ascii_case("24bit")
+        }) {
+            Self::TrueColor
+        } else {
+            Self::Indexed
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Color {
+    Rgb(u8, u8, u8),
+    Indexed(u8),
+}
+
+impl Color {
+    fn write_sgr(self, foreground: bool, output: &mut String) {
+        output.push_str(if foreground { "38" } else { "48" });
+        match self {
+            Color::Rgb(red, green, blue) => {
+                output.push_str(";2;");
+                push_decimal(output, red);
+                output.push(';');
+                push_decimal(output, green);
+                output.push(';');
+                push_decimal(output, blue);
+            }
+            Color::Indexed(index) => {
+                output.push_str(";5;");
+                push_decimal(output, index);
+            }
+        }
+    }
+}
+
+fn push_decimal(output: &mut String, value: u8) {
+    let hundreds = value / 100;
+    if hundreds > 0 {
+        output.push(char::from(b'0' + hundreds));
+    }
+    let tens = (value / 10) % 10;
+    if hundreds > 0 || tens > 0 {
+        output.push(char::from(b'0' + tens));
+    }
+    output.push(char::from(b'0' + value % 10));
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ThemeColor {
+    rgb: (u8, u8, u8),
+    indexed: u8,
+}
+
+impl ThemeColor {
+    const fn resolve(self, mode: ColorMode) -> Color {
+        match mode {
+            ColorMode::TrueColor => Color::Rgb(self.rgb.0, self.rgb.1, self.rgb.2),
+            ColorMode::Indexed => Color::Indexed(self.indexed),
+        }
+    }
+}
+
+struct Theme {
+    background: ThemeColor,
+    surface: ThemeColor,
+    surface_selected: ThemeColor,
+    text: ThemeColor,
+    muted: ThemeColor,
+    title: ThemeColor,
+    accent: ThemeColor,
+    accent_strong: ThemeColor,
+    border: ThemeColor,
+    border_focus: ThemeColor,
+    success: ThemeColor,
+    danger: ThemeColor,
+}
+
+const THEME: Theme = Theme {
+    background: ThemeColor {
+        rgb: (13, 17, 23),
+        indexed: 233,
+    },
+    surface: ThemeColor {
+        rgb: (22, 27, 34),
+        indexed: 234,
+    },
+    surface_selected: ThemeColor {
+        rgb: (45, 50, 57),
+        indexed: 236,
+    },
+    text: ThemeColor {
+        rgb: (201, 209, 217),
+        indexed: 252,
+    },
+    muted: ThemeColor {
+        rgb: (139, 148, 158),
+        indexed: 246,
+    },
+    title: ThemeColor {
+        rgb: (240, 246, 252),
+        indexed: 255,
+    },
+    accent: ThemeColor {
+        rgb: (230, 237, 243),
+        indexed: 254,
+    },
+    accent_strong: ThemeColor {
+        rgb: (240, 246, 252),
+        indexed: 255,
+    },
+    border: ThemeColor {
+        rgb: (110, 118, 129),
+        indexed: 243,
+    },
+    border_focus: ThemeColor {
+        rgb: (201, 209, 217),
+        indexed: 252,
+    },
+    success: ThemeColor {
+        rgb: (158, 169, 178),
+        indexed: 248,
+    },
+    danger: ThemeColor {
+        rgb: (240, 246, 252),
+        indexed: 255,
+    },
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Style {
-    Normal,
-    Bold,
-    Dim,
+    Base,
+    Muted,
+    Strong,
     Accent,
-    Selected,
-    Header,
+    Logo,
     Danger,
     Success,
-    TabInactive,
+    Header,
+    HeaderRule,
+    Footer,
+    Panel,
+    PanelMuted,
+    PanelStrong,
+    PanelAccent,
+    PanelBorder,
+    PanelQuietBorder,
+    PanelSelected,
+    PanelSelectedStrong,
+    PanelSelectedAccent,
+    PanelSelectedBorder,
 }
 
 impl Style {
-    const fn code(self) -> &'static str {
+    const fn colors(self) -> (ThemeColor, ThemeColor) {
         match self {
-            Style::Normal => "\x1b[0m",
-            Style::Bold => "\x1b[1m",
-            Style::Dim => "\x1b[2m",
-            Style::Accent => "\x1b[36m",
-            Style::Selected => "\x1b[7m",
-            Style::Header => "\x1b[1;97;44m",
-            Style::Danger => "\x1b[31m",
-            Style::Success => "\x1b[32m",
-            Style::TabInactive => "\x1b[2;37m",
+            Style::Base => (THEME.text, THEME.background),
+            Style::Muted => (THEME.muted, THEME.background),
+            Style::Strong => (THEME.title, THEME.background),
+            Style::Accent => (THEME.accent, THEME.background),
+            Style::Logo => (THEME.text, THEME.background),
+            Style::Danger => (THEME.danger, THEME.background),
+            Style::Success => (THEME.success, THEME.background),
+            Style::Header => (THEME.title, THEME.surface),
+            Style::HeaderRule => (THEME.border, THEME.background),
+            Style::Footer => (THEME.muted, THEME.surface),
+            Style::Panel => (THEME.text, THEME.surface),
+            Style::PanelMuted => (THEME.muted, THEME.surface),
+            Style::PanelStrong => (THEME.title, THEME.surface),
+            Style::PanelAccent => (THEME.accent_strong, THEME.surface),
+            Style::PanelBorder => (THEME.border_focus, THEME.surface),
+            Style::PanelQuietBorder => (THEME.border, THEME.surface),
+            Style::PanelSelected => (THEME.text, THEME.surface_selected),
+            Style::PanelSelectedStrong => (THEME.title, THEME.surface_selected),
+            Style::PanelSelectedAccent => (THEME.accent, THEME.surface_selected),
+            Style::PanelSelectedBorder => (THEME.border, THEME.surface_selected),
         }
+    }
+
+    const fn bold(self) -> bool {
+        matches!(
+            self,
+            Style::Strong
+                | Style::Logo
+                | Style::Header
+                | Style::PanelStrong
+                | Style::PanelAccent
+                | Style::PanelSelectedStrong
+                | Style::PanelSelectedAccent
+        )
+    }
+
+    fn write_sgr(self, mode: ColorMode, output: &mut String) {
+        let (foreground, background) = self.colors();
+        output.push_str("\x1b[0");
+        if self.bold() {
+            output.push_str(";1");
+        }
+        output.push(';');
+        foreground.resolve(mode).write_sgr(true, output);
+        output.push(';');
+        background.resolve(mode).write_sgr(false, output);
+        output.push('m');
     }
 }
 
@@ -743,38 +950,40 @@ struct Canvas {
     width: usize,
     height: usize,
     cells: Vec<Cell>,
+    color_mode: ColorMode,
 }
 
 impl Canvas {
-    fn new(width: usize, height: usize) -> Self {
+    fn new(width: usize, height: usize, color_mode: ColorMode) -> Self {
         let width = width.clamp(1, MAX_TERMINAL_COLS);
         let height = height.clamp(1, MAX_TERMINAL_ROWS);
         Self {
             width,
             height,
-            cells: vec![Cell::blank(Style::Normal); width * height],
+            cells: vec![Cell::blank(Style::Base); width * height],
+            color_mode,
         }
     }
 
-    fn clear_overlap(&mut self, x: usize, y: usize) {
+    fn clear_overlap(&mut self, x: usize, y: usize, style: Style) {
         if x >= self.width || y >= self.height {
             return;
         }
         let index = y * self.width + x;
         let width = self.cells[index].width;
         if width == 2 {
-            self.cells[index] = Cell::blank(Style::Normal);
+            self.cells[index] = Cell::blank(style);
             if x + 1 < self.width {
-                self.cells[index + 1] = Cell::blank(Style::Normal);
+                self.cells[index + 1] = Cell::blank(style);
             }
         } else if width == 0 {
             if x > 0 {
                 let previous = index.saturating_sub(1);
                 if self.cells[previous].width == 2 {
-                    self.cells[previous] = Cell::blank(Style::Normal);
+                    self.cells[previous] = Cell::blank(style);
                 }
             }
-            self.cells[index] = Cell::blank(Style::Normal);
+            self.cells[index] = Cell::blank(style);
         }
     }
 
@@ -782,7 +991,7 @@ impl Canvas {
         if x >= self.width || y >= self.height {
             return;
         }
-        self.clear_overlap(x, y);
+        self.clear_overlap(x, y, style);
         let index = y * self.width + x;
         self.cells[index] = Cell::blank(style);
     }
@@ -819,9 +1028,9 @@ impl Canvas {
             if column.saturating_add(width) > end {
                 break;
             }
-            self.clear_overlap(column, y);
+            self.clear_overlap(column, y, style);
             if width == 2 {
-                self.clear_overlap(column + 1, y);
+                self.clear_overlap(column + 1, y, style);
                 let index = y * self.width + column;
                 self.cells[index] = Cell {
                     ch: character,
@@ -850,12 +1059,12 @@ impl Canvas {
     }
 
     fn render(&self) -> String {
-        let mut output = String::with_capacity(self.width * self.height);
+        let mut output = String::with_capacity(self.width.saturating_mul(self.height));
         output.push_str("\x1b[H");
         for row in 0..self.height {
+            let mut current = Style::Base;
+            current.write_sgr(self.color_mode, &mut output);
             output.push_str("\x1b[2K");
-            let mut current = Style::Normal;
-            output.push_str(current.code());
             let mut column = 0;
             while column < self.width {
                 let cell = self.cells[row * self.width + column];
@@ -865,15 +1074,13 @@ impl Canvas {
                 }
                 if cell.style != current {
                     current = cell.style;
-                    output.push_str(current.code());
+                    current.write_sgr(self.color_mode, &mut output);
                 }
                 output.push(cell.ch);
                 let step = if cell.width == 2 { 2 } else { 1 };
                 column += step;
             }
-            if current != Style::Normal {
-                output.push_str(Style::Normal.code());
-            }
+            output.push_str("\x1b[0m");
             if row + 1 < self.height {
                 output.push_str("\r\n");
             }
@@ -884,11 +1091,11 @@ impl Canvas {
 
 impl Drop for Canvas {
     fn drop(&mut self) {
-        self.cells.fill(Cell::blank(Style::Normal));
+        self.cells.fill(Cell::blank(Style::Base));
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
     Passwords,
     Authenticator,
@@ -1423,17 +1630,20 @@ impl App {
 
     fn handle_hub_key(&mut self, key: Key) {
         match key {
-            Key::Up
-            | Key::Down
-            | Key::Left
-            | Key::Right
-            | Key::Tab
-            | Key::BackTab
-            | Key::Char('k')
-            | Key::Char('j') => self.toggle_hub_selection(),
+            Key::Left | Key::Up | Key::Char('h') | Key::Char('k') => {
+                self.switch_section(Section::Passwords)
+            }
+            Key::Right | Key::Down | Key::Char('l') | Key::Char('j') => {
+                self.switch_section(Section::Authenticator)
+            }
+            Key::Tab | Key::BackTab => self.toggle_hub_selection(),
             Key::Enter => self.open_section(self.section),
-            Key::Char('1') => self.open_section(Section::Passwords),
-            Key::Char('2') => self.open_section(Section::Authenticator),
+            Key::Char('1') | Key::Char('p') | Key::Char('P') => {
+                self.open_section(Section::Passwords)
+            }
+            Key::Char('2') | Key::Char('a') | Key::Char('A') => {
+                self.open_section(Section::Authenticator)
+            }
             _ => {}
         }
     }
@@ -1904,7 +2114,11 @@ impl App {
     }
 
     fn render_frame(&self, width: usize, height: usize) -> String {
-        let mut canvas = Canvas::new(width.max(1), height.max(1));
+        self.render_frame_with_mode(width, height, ColorMode::detect())
+    }
+
+    fn render_frame_with_mode(&self, width: usize, height: usize, mode: ColorMode) -> String {
+        let mut canvas = Canvas::new(width.max(1), height.max(1), mode);
         self.draw(&mut canvas);
         canvas.render()
     }
@@ -1913,7 +2127,7 @@ impl App {
         let width = canvas.width;
         let height = canvas.height;
         if width < MIN_WIDTH || height < MIN_HEIGHT {
-            canvas.fill_rect(0, 0, width, height, Style::Normal);
+            canvas.fill_rect(0, 0, width, height, Style::Base);
             let message = format!("Terminal too small (need {MIN_WIDTH}x{MIN_HEIGHT})");
             canvas.put(
                 1,
@@ -1924,7 +2138,7 @@ impl App {
             );
             return;
         }
-        canvas.fill_rect(0, 0, width, height, Style::Normal);
+        canvas.fill_rect(0, 0, width, height, Style::Base);
         if self.view == View::Hub {
             self.draw_hub(canvas);
         } else {
@@ -1935,47 +2149,153 @@ impl App {
 
     fn draw_hub(&self, canvas: &mut Canvas) {
         let width = canvas.width;
-        let center_y = canvas.height / 2;
-        put_centered(
-            canvas,
-            center_y.saturating_sub(3),
-            "possy",
-            Style::Bold,
-            width,
-        );
-        for (offset, section) in [Section::Passwords, Section::Authenticator]
-            .into_iter()
-            .enumerate()
-        {
-            let selected = self.section == section;
-            let label = if selected {
-                format!("> {} <", section.label())
-            } else {
-                format!("  {}  ", section.label())
-            };
-            let style = if selected {
-                Style::Selected
-            } else {
-                Style::Normal
-            };
-            put_centered(
+        let height = canvas.height;
+        let footer_row = height.saturating_sub(1);
+        let body_height = footer_row;
+        let side_by_side = width >= HUB_SIDE_BY_SIDE_MIN_WIDTH;
+        let cards_height = if side_by_side {
+            HUB_CARD_HEIGHT
+        } else {
+            HUB_CARD_HEIGHT.saturating_mul(2).saturating_add(1)
+        };
+        let logo_rows = HUB_LOGO_ROWS.len();
+        let show_logo = width >= HUB_LOGO_MIN_WIDTH
+            && body_height
+                >= logo_rows
+                    .saturating_add(HUB_LOGO_CARD_GAP)
+                    .saturating_add(cards_height)
+                    .saturating_add(HUB_LOGO_MIN_PADDING.saturating_mul(2));
+        let header_height = if show_logo { logo_rows } else { 1 };
+        let header_gap = if show_logo { HUB_LOGO_CARD_GAP } else { 1 };
+        let content_height = header_height
+            .saturating_add(header_gap)
+            .saturating_add(cards_height);
+        let start_y = body_height.saturating_sub(content_height) / 2;
+        if show_logo {
+            draw_hub_logo(canvas, start_y, width);
+        } else {
+            put_centered(canvas, start_y, "possy", Style::Logo, width);
+        }
+        let cards_y = start_y
+            .saturating_add(header_height)
+            .saturating_add(header_gap);
+        let available_width = width.saturating_sub(HUB_HORIZONTAL_MARGIN.saturating_mul(2));
+        if side_by_side {
+            let card_width =
+                (available_width.saturating_sub(HUB_CARD_GAP) / 2).min(HUB_CARD_MAX_WIDTH);
+            let group_width = card_width.saturating_mul(2).saturating_add(HUB_CARD_GAP);
+            let left_x = width.saturating_sub(group_width) / 2;
+            let right_x = left_x
+                .saturating_add(card_width)
+                .saturating_add(HUB_CARD_GAP);
+            self.draw_hub_card(canvas, left_x, cards_y, card_width, Section::Passwords);
+            self.draw_hub_card(canvas, right_x, cards_y, card_width, Section::Authenticator);
+        } else {
+            let card_width = available_width.min(HUB_STACKED_CARD_MAX_WIDTH);
+            let card_x = width.saturating_sub(card_width) / 2;
+            self.draw_hub_card(canvas, card_x, cards_y, card_width, Section::Passwords);
+            self.draw_hub_card(
                 canvas,
-                center_y.saturating_sub(1).saturating_add(offset),
-                &label,
-                style,
-                width,
+                card_x,
+                cards_y.saturating_add(HUB_CARD_HEIGHT).saturating_add(1),
+                card_width,
+                Section::Authenticator,
             );
         }
-        let hint_row = center_y
-            .saturating_add(3)
-            .min(canvas.height.saturating_sub(1));
-        put_centered(
-            canvas,
-            hint_row,
-            "Up/Down choose  Enter open  q quit",
-            Style::Dim,
+        let cards_end = cards_y.saturating_add(cards_height);
+        let status_row = footer_row.saturating_sub(1);
+        if cards_end <= status_row {
+            self.draw_status(canvas, status_row);
+        }
+        canvas.fill_rect(0, footer_row, width, 1, Style::Footer);
+        let hints = if width >= 66 {
+            "←/→ h/l Tab choose  ·  Enter open  ·  1/p 2/a open  ·  q lock"
+        } else {
+            "←/→ h/l Tab  1/p 2/a  Enter  q lock"
+        };
+        put_centered(canvas, footer_row, hints, Style::Footer, width);
+    }
+
+    fn draw_hub_card(
+        &self,
+        canvas: &mut Canvas,
+        x: usize,
+        y: usize,
+        width: usize,
+        section: Section,
+    ) {
+        if width < 12 {
+            return;
+        }
+        let selected = self.section == section;
+        let background = if selected {
+            Style::PanelSelected
+        } else {
+            Style::Panel
+        };
+        let frame_style = if selected {
+            Style::PanelSelectedBorder
+        } else {
+            Style::PanelQuietBorder
+        };
+        let title_style = if selected {
+            Style::PanelSelectedStrong
+        } else {
+            Style::PanelStrong
+        };
+        canvas.fill_rect(x, y, width, HUB_CARD_HEIGHT, background);
+        let top_frame = "▔".repeat(width);
+        let bottom_frame = "▁".repeat(width);
+        canvas.put(x, y, &top_frame, frame_style, width);
+        canvas.put(
+            x,
+            y.saturating_add(HUB_CARD_HEIGHT).saturating_sub(1),
+            &bottom_frame,
+            frame_style,
             width,
         );
+        let marker_width: usize = 2;
+        let max_label_width = Section::Passwords
+            .label()
+            .len()
+            .max(Section::Authenticator.label().len());
+        let content_width = marker_width.saturating_add(max_label_width);
+        let inner_width = width.saturating_sub(1);
+        let content_x = x
+            .saturating_add(1)
+            .saturating_add(inner_width.saturating_sub(content_width) / 2);
+        let label_x = content_x.saturating_add(marker_width);
+        let content_row = y.saturating_add(1);
+        if selected {
+            let accent_style = Style::PanelSelectedAccent;
+            for row in y..y.saturating_add(HUB_CARD_HEIGHT) {
+                canvas.put(x, row, "┃", accent_style, 1);
+            }
+            canvas.put(content_x, content_row, "▸", accent_style, 1);
+        }
+        canvas.put(
+            label_x,
+            content_row,
+            section.label(),
+            title_style,
+            width.saturating_sub(label_x.saturating_sub(x)),
+        );
+    }
+
+    fn draw_status(&self, canvas: &mut Canvas, row: usize) {
+        if row >= canvas.height {
+            return;
+        }
+        canvas.fill_rect(0, row, canvas.width, 1, Style::Base);
+        if let Some(status) = &self.status {
+            canvas.put(
+                1,
+                row,
+                &status.text,
+                status.kind.style(),
+                canvas.width.saturating_sub(2),
+            );
+        }
     }
 
     fn draw_workspace(&self, canvas: &mut Canvas) {
@@ -1993,8 +2313,8 @@ impl App {
             view_label
         );
         canvas.put(0, 0, &header, Style::Header, width);
-        let separator = "-".repeat(width);
-        canvas.put(0, 1, &separator, Style::Dim, width);
+        let separator = "─".repeat(width);
+        canvas.put(0, 1, &separator, Style::HeaderRule, width);
         let body_top = 2;
         let body_bottom = height.saturating_sub(2);
         if body_bottom > body_top {
@@ -2010,23 +2330,14 @@ impl App {
             }
         }
         let status_row = height.saturating_sub(2);
-        canvas.fill_rect(0, status_row, width, 1, Style::Normal);
-        if let Some(status) = &self.status {
-            canvas.put(
-                1,
-                status_row,
-                &status.text,
-                status.kind.style(),
-                width.saturating_sub(2),
-            );
-        }
+        self.draw_status(canvas, status_row);
         let footer_row = height.saturating_sub(1);
-        canvas.fill_rect(0, footer_row, width, 1, Style::TabInactive);
+        canvas.fill_rect(0, footer_row, width, 1, Style::Footer);
         canvas.put(
             1,
             footer_row,
             self.footer_hints(),
-            Style::TabInactive,
+            Style::Footer,
             width.saturating_sub(2),
         );
     }
@@ -2048,7 +2359,7 @@ impl App {
             (View::Detail, Section::Authenticator) => {
                 "c copy code | d remove | / filter | Tab switch | Esc back | q lock & quit"
             }
-            (View::Hub, _) => "Up/Down choose | Enter open | q lock & quit",
+            (View::Hub, _) => "←/→ h/l Tab  Enter  q lock",
         }
     }
 
@@ -2065,7 +2376,7 @@ impl App {
             Section::Passwords => format!(" Credentials ({}/{}) ", indices.len(), total),
             Section::Authenticator => format!(" TOTP entries ({}/{}) ", indices.len(), total),
         };
-        canvas.put(x, y, &title, Style::Bold, width);
+        canvas.put(x, y, &title, Style::Strong, width);
         let mut row = y.saturating_add(1);
         let show_filter = self.filter_editing || !self.filter.is_empty();
         if show_filter && row < y.saturating_add(height) {
@@ -2091,7 +2402,7 @@ impl App {
             } else {
                 "No entries match the filter."
             };
-            canvas.put(x + 1, row, message, Style::Dim, width.saturating_sub(1));
+            canvas.put(x + 1, row, message, Style::Muted, width.saturating_sub(1));
             return;
         }
         let visible = y.saturating_add(height).saturating_sub(row);
@@ -2105,13 +2416,13 @@ impl App {
             let row_y = row + offset;
             let selected = position == self.selected;
             if selected {
-                canvas.fill_rect(x, row_y, width, 1, Style::Selected);
+                canvas.fill_rect(x, row_y, width, 1, Style::PanelSelected);
             }
             let prefix = if selected { "> " } else { "  " };
             let prefix_style = if selected {
-                Style::Selected
+                Style::PanelSelectedAccent
             } else {
-                Style::Dim
+                Style::Muted
             };
             canvas.put(x, row_y, prefix, prefix_style, 2);
             let content_x = x + 2;
@@ -2135,9 +2446,9 @@ impl App {
                 format!("{label} ({secondary})")
             };
             let label_style = if selected {
-                Style::Selected
+                Style::PanelSelectedStrong
             } else {
-                Style::Bold
+                Style::Strong
             };
             canvas.put(content_x, row_y, &line, label_style, available);
         }
@@ -2161,7 +2472,7 @@ impl App {
         width: usize,
         height: usize,
     ) {
-        canvas.put(x, y, " Credential ", Style::Bold, width);
+        canvas.put(x, y, " Credential ", Style::Strong, width);
         let end = y.saturating_add(height);
         let Some(index) = self.selected_actual_index() else {
             let message = if self.session.vault.credentials.is_empty() {
@@ -2170,7 +2481,7 @@ impl App {
                 "No credential matches the filter."
             };
             if y.saturating_add(1) < end {
-                canvas.put(x + 1, y + 1, message, Style::Dim, width.saturating_sub(1));
+                canvas.put(x + 1, y + 1, message, Style::Muted, width.saturating_sub(1));
             }
             return;
         };
@@ -2186,7 +2497,7 @@ impl App {
                 width,
                 "Service:",
                 &credential.service,
-                Style::Normal,
+                Style::Base,
             );
             row = row.saturating_add(1);
         }
@@ -2198,7 +2509,7 @@ impl App {
                 width,
                 "Username:",
                 &credential.username,
-                Style::Normal,
+                Style::Base,
             );
             row = row.saturating_add(1);
         }
@@ -2222,7 +2533,7 @@ impl App {
                     width,
                     "Password:",
                     "******** (hidden)",
-                    Style::Dim,
+                    Style::Muted,
                 );
             }
             row = row.saturating_add(1);
@@ -2232,7 +2543,7 @@ impl App {
                 x + 1,
                 row,
                 "Password revealed. Press r to hide.",
-                Style::Dim,
+                Style::Muted,
                 width.saturating_sub(1),
             );
             row = row.saturating_add(1);
@@ -2243,7 +2554,7 @@ impl App {
                 x + 1,
                 row,
                 "r reveal/hide   c copy   d delete",
-                Style::Dim,
+                Style::Muted,
                 width.saturating_sub(1),
             );
         }
@@ -2257,7 +2568,7 @@ impl App {
         width: usize,
         height: usize,
     ) {
-        canvas.put(x, y, " TOTP ", Style::Bold, width);
+        canvas.put(x, y, " TOTP ", Style::Strong, width);
         let end = y.saturating_add(height);
         let Some(index) = self.selected_actual_index() else {
             let message = if self.session.vault.totps.is_empty() {
@@ -2266,7 +2577,7 @@ impl App {
                 "No TOTP entry matches the filter."
             };
             if y.saturating_add(1) < end {
-                canvas.put(x + 1, y + 1, message, Style::Dim, width.saturating_sub(1));
+                canvas.put(x + 1, y + 1, message, Style::Muted, width.saturating_sub(1));
             }
             return;
         };
@@ -2288,7 +2599,7 @@ impl App {
                 width,
                 "Service:",
                 &entry.service,
-                Style::Normal,
+                Style::Base,
             );
             row = row.saturating_add(1);
         }
@@ -2300,7 +2611,7 @@ impl App {
                 }
                 if row < end {
                     let expires = format!("{remaining}s");
-                    draw_field(canvas, x, row, width, "Expires:", &expires, Style::Bold);
+                    draw_field(canvas, x, row, width, "Expires:", &expires, Style::Strong);
                     row = row.saturating_add(1);
                 }
                 if row < end {
@@ -2330,12 +2641,12 @@ impl App {
         row = row.saturating_add(1);
         if row < end {
             let issuer = entry.issuer.as_deref().unwrap_or("-");
-            draw_field(canvas, x, row, width, "Issuer:", issuer, Style::Normal);
+            draw_field(canvas, x, row, width, "Issuer:", issuer, Style::Base);
             row = row.saturating_add(1);
         }
         if row < end {
             let account = entry.account.as_deref().unwrap_or("-");
-            draw_field(canvas, x, row, width, "Account:", account, Style::Normal);
+            draw_field(canvas, x, row, width, "Account:", account, Style::Base);
             row = row.saturating_add(1);
         }
         if row < end {
@@ -2344,25 +2655,17 @@ impl App {
                 totp::Algorithm::Sha256 => "SHA256",
                 totp::Algorithm::Sha512 => "SHA512",
             };
-            draw_field(
-                canvas,
-                x,
-                row,
-                width,
-                "Algorithm:",
-                algorithm,
-                Style::Normal,
-            );
+            draw_field(canvas, x, row, width, "Algorithm:", algorithm, Style::Base);
             row = row.saturating_add(1);
         }
         if row < end {
             let period = format!("{}s", entry.period);
-            draw_field(canvas, x, row, width, "Period:", &period, Style::Normal);
+            draw_field(canvas, x, row, width, "Period:", &period, Style::Base);
             row = row.saturating_add(1);
         }
         if row < end {
             let digits = format!("{}", entry.digits);
-            draw_field(canvas, x, row, width, "Digits:", &digits, Style::Normal);
+            draw_field(canvas, x, row, width, "Digits:", &digits, Style::Base);
             row = row.saturating_add(1);
         }
         row = row.saturating_add(1);
@@ -2371,7 +2674,7 @@ impl App {
                 x + 1,
                 row,
                 "c copy code   d delete",
-                Style::Dim,
+                Style::Muted,
                 width.saturating_sub(1),
             );
         }
@@ -2393,8 +2696,8 @@ impl App {
                 (
                     title.clone(),
                     vec![
-                        (format!("{prompt}:"), Style::Normal),
-                        (format!("> {visible}"), Style::Accent),
+                        (format!("{prompt}:"), Style::Panel),
+                        (format!("> {visible}"), Style::PanelAccent),
                     ],
                     "Enter confirm   Esc cancel   Ctrl+U clear",
                 )
@@ -2411,12 +2714,15 @@ impl App {
                 (
                     "Add credential".to_string(),
                     vec![
-                        (format!("Set password for {account}:"), Style::Normal),
+                        (format!("Set password for {account}:"), Style::Panel),
                         (
                             "[g] Generate a secure random password".to_string(),
-                            Style::Accent,
+                            Style::PanelAccent,
                         ),
-                        ("[m] Enter a password manually".to_string(), Style::Accent),
+                        (
+                            "[m] Enter a password manually".to_string(),
+                            Style::PanelAccent,
+                        ),
                     ],
                     "g generate   m manual   Esc cancel",
                 )
@@ -2429,8 +2735,11 @@ impl App {
                 (
                     title.to_string(),
                     vec![
-                        (format!("{action} '{service}'?"), Style::Normal),
-                        ("This action cannot be undone.".to_string(), Style::Dim),
+                        (format!("{action} '{service}'?"), Style::Panel),
+                        (
+                            "This action cannot be undone.".to_string(),
+                            Style::PanelMuted,
+                        ),
                     ],
                     "y confirm   n / Esc cancel",
                 )
@@ -2451,27 +2760,25 @@ impl App {
         let box_height = lines.len().saturating_add(4).min(canvas.height);
         let box_x = canvas.width.saturating_sub(box_width) / 2;
         let box_y = canvas.height.saturating_sub(box_height) / 2;
-        canvas.fill_rect(box_x, box_y, box_width, box_height, Style::Normal);
+        canvas.fill_rect(box_x, box_y, box_width, box_height, Style::Panel);
         let inner_width = box_width.saturating_sub(2);
-        let horizontal = "-".repeat(inner_width);
-        canvas.put(box_x, box_y, "+", Style::Accent, 1);
-        canvas.put(box_x + 1, box_y, &horizontal, Style::Accent, inner_width);
-        canvas.put(box_x + box_width - 1, box_y, "+", Style::Accent, 1);
+        let horizontal = "─".repeat(inner_width);
+        let top = format!("╭{horizontal}╮");
+        let bottom_border = format!("╰{horizontal}╯");
+        canvas.put(box_x, box_y, &top, Style::PanelBorder, box_width);
         let bottom = box_y + box_height - 1;
         for offset in 1..box_height.saturating_sub(1) {
             let row = box_y + offset;
-            canvas.put(box_x, row, "|", Style::Accent, 1);
-            canvas.put(box_x + box_width - 1, row, "|", Style::Accent, 1);
+            canvas.put(box_x, row, "│", Style::PanelBorder, 1);
+            canvas.put(box_x + box_width - 1, row, "│", Style::PanelBorder, 1);
         }
-        canvas.put(box_x, bottom, "+", Style::Accent, 1);
-        canvas.put(box_x + 1, bottom, &horizontal, Style::Accent, inner_width);
-        canvas.put(box_x + box_width - 1, bottom, "+", Style::Accent, 1);
+        canvas.put(box_x, bottom, &bottom_border, Style::PanelBorder, box_width);
         let title_text = format!(" {title} ");
         canvas.put(
             box_x + 2,
             box_y,
             &title_text,
-            Style::Bold,
+            Style::PanelStrong,
             box_width.saturating_sub(4),
         );
         for (offset, (text, style)) in lines.iter().enumerate() {
@@ -2486,16 +2793,40 @@ impl App {
             box_x + 2,
             hint_row,
             hints,
-            Style::Dim,
+            Style::PanelMuted,
             box_width.saturating_sub(4),
         );
     }
 }
 
 fn put_centered(canvas: &mut Canvas, row: usize, text: &str, style: Style, width: usize) {
+    put_centered_in(canvas, 0, row, text, style, width);
+}
+
+fn put_centered_in(
+    canvas: &mut Canvas,
+    x: usize,
+    row: usize,
+    text: &str,
+    style: Style,
+    width: usize,
+) {
     let text_width = UnicodeWidthStr::width(text);
-    let x = width.saturating_sub(text_width) / 2;
-    canvas.put(x, row, text, style, width.saturating_sub(x));
+    let offset = width.saturating_sub(text_width) / 2;
+    canvas.put(
+        x.saturating_add(offset),
+        row,
+        text,
+        style,
+        width.saturating_sub(offset),
+    );
+}
+
+fn draw_hub_logo(canvas: &mut Canvas, y: usize, width: usize) {
+    let x = width.saturating_sub(HUB_LOGO_WIDTH) / 2;
+    for (row, line) in HUB_LOGO_ROWS.iter().enumerate() {
+        canvas.put(x, y.saturating_add(row), line, Style::Logo, HUB_LOGO_WIDTH);
+    }
 }
 
 fn draw_field(
@@ -2512,7 +2843,7 @@ fn draw_field(
     }
     let label_x = x + 1;
     let label_width = FIELD_LABEL_WIDTH.min(width.saturating_sub(2));
-    canvas.put(label_x, row, label, Style::Dim, label_width);
+    canvas.put(label_x, row, label, Style::Muted, label_width);
     let value_x = label_x + label_width + 1;
     let panel_end = x.saturating_add(width).saturating_sub(1);
     if value_x < panel_end {
@@ -2667,7 +2998,7 @@ mod tests {
             terminal_size_from_winsize(forged),
             (MAX_TERMINAL_COLS, MAX_TERMINAL_ROWS)
         );
-        let canvas = Canvas::new(usize::MAX, usize::MAX);
+        let canvas = Canvas::new(usize::MAX, usize::MAX, ColorMode::Indexed);
         assert_eq!(canvas.width, MAX_TERMINAL_COLS);
         assert_eq!(canvas.height, MAX_TERMINAL_ROWS);
     }
@@ -2714,8 +3045,8 @@ mod tests {
 
     #[test]
     fn canvas_sanitizes_controls_and_tracks_wide_cells() {
-        let mut canvas = Canvas::new(6, 2);
-        canvas.put(0, 0, "a\nb\x1b中c", Style::Normal, 6);
+        let mut canvas = Canvas::new(6, 2, ColorMode::Indexed);
+        canvas.put(0, 0, "a\nb\x1b中c", Style::Base, 6);
         assert_eq!(canvas.cells[0].ch, 'a');
         assert_eq!(canvas.cells[1].ch, ' ');
         assert_eq!(canvas.cells[2].ch, 'b');
@@ -2724,6 +3055,15 @@ mod tests {
         assert_eq!(canvas.cells[4].width, 2);
         assert_eq!(canvas.cells[5].width, 0);
         assert!(canvas.render().starts_with("\x1b[H"));
+
+        let mut panel = Canvas::new(4, 1, ColorMode::TrueColor);
+        panel.fill_rect(0, 0, 4, 1, Style::Panel);
+        panel.put(0, 0, "中", Style::Panel, 2);
+        panel.put(0, 0, "x", Style::PanelSelected, 1);
+        assert_eq!(panel.cells[0].ch, 'x');
+        assert_eq!(panel.cells[0].style, Style::PanelSelected);
+        assert_eq!(panel.cells[1].ch, ' ');
+        assert_eq!(panel.cells[1].style, Style::PanelSelected);
     }
 
     #[test]
@@ -2739,5 +3079,585 @@ mod tests {
         assert!(matches_needle("GitHub alice", "github"));
         assert!(matches_needle("GitHub", ""));
         assert!(!matches_needle("GitHub", "gitlab"));
+    }
+
+    fn canvas_rows(canvas: &Canvas) -> Vec<String> {
+        (0..canvas.height)
+            .map(|row| {
+                let mut line = String::new();
+                for column in 0..canvas.width {
+                    let cell = canvas.cells[row * canvas.width + column];
+                    if cell.width != 0 {
+                        line.push(cell.ch);
+                    }
+                }
+                line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    fn frame_rows(app: &App, width: usize, height: usize) -> Vec<String> {
+        let mut canvas = Canvas::new(width, height, ColorMode::TrueColor);
+        app.draw(&mut canvas);
+        canvas_rows(&canvas)
+    }
+
+    fn is_logo_glyph(ch: char) -> bool {
+        matches!(ch, '█' | '▀' | '▄')
+    }
+
+    fn rgb_distance(first: (u8, u8, u8), second: (u8, u8, u8)) -> f64 {
+        let red = f64::from(first.0) - f64::from(second.0);
+        let green = f64::from(first.1) - f64::from(second.1);
+        let blue = f64::from(first.2) - f64::from(second.2);
+        (red * red + green * green + blue * blue).sqrt()
+    }
+
+    fn assert_theme_frame(app: &App, width: usize, height: usize) {
+        for mode in [ColorMode::TrueColor, ColorMode::Indexed] {
+            let rendered = app.render_frame_with_mode(width, height, mode);
+            let body = rendered
+                .strip_prefix("\x1b[H")
+                .expect("frame must start with cursor home");
+            let rows: Vec<&str> = body.split("\r\n").collect();
+            assert_eq!(rows.len(), height.clamp(1, MAX_TERMINAL_ROWS));
+            for row in rows {
+                assert!(row.starts_with("\x1b[0;"), "{row}");
+                assert!(row.contains("\x1b[2K"), "{row}");
+                assert!(row.ends_with("\x1b[0m"), "{row}");
+                let initial_sgr = row.split('m').next().unwrap_or("");
+                assert!(initial_sgr.contains(";38;"), "{row}");
+                assert!(initial_sgr.contains(";48;"), "{row}");
+                assert!(!row.contains("\x1b[7m"), "{row}");
+                assert!(!row.contains("\x1b[2m"), "{row}");
+                assert!(!row.contains(";39"), "{row}");
+                assert!(!row.contains(";49"), "{row}");
+            }
+            match mode {
+                ColorMode::TrueColor => assert!(!rendered.contains(";5;"), "{rendered}"),
+                ColorMode::Indexed => {
+                    let mut rest = rendered.as_str();
+                    let mut found = 0;
+                    while let Some(position) = rest.find(";5;") {
+                        rest = &rest[position + 3..];
+                        let digits: String = rest
+                            .chars()
+                            .take_while(|character| character.is_ascii_digit())
+                            .collect();
+                        let index: u16 = digits.parse().expect("indexed color index");
+                        assert!((16..=255).contains(&index), "invalid indexed color {index}");
+                        found += 1;
+                        rest = &rest[digits.len()..];
+                    }
+                    assert!(found > 0);
+                }
+            }
+        }
+    }
+
+    fn relative_luminance((red, green, blue): (u8, u8, u8)) -> f64 {
+        fn channel(value: u8) -> f64 {
+            let value = f64::from(value) / 255.0;
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * channel(red) + 0.7152 * channel(green) + 0.0722 * channel(blue)
+    }
+
+    fn contrast_ratio(first: (u8, u8, u8), second: (u8, u8, u8)) -> f64 {
+        let first = relative_luminance(first);
+        let second = relative_luminance(second);
+        let (high, low) = if first >= second {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    fn ansi_rgb(index: u8) -> (u8, u8, u8) {
+        assert!(index >= 16, "host palette color {index} must not be used");
+        if index <= 231 {
+            let levels = [0_u8, 95, 135, 175, 215, 255];
+            let offset = usize::from(index - 16);
+            (
+                levels[offset / 36],
+                levels[(offset % 36) / 6],
+                levels[offset % 6],
+            )
+        } else {
+            let level = 8 + (index - 232) * 10;
+            (level, level, level)
+        }
+    }
+
+    fn resolved_rgb(color: Color) -> (u8, u8, u8) {
+        match color {
+            Color::Rgb(red, green, blue) => (red, green, blue),
+            Color::Indexed(index) => ansi_rgb(index),
+        }
+    }
+
+    #[test]
+    fn color_mode_detection_uses_truecolor_when_advertised_and_falls_back() {
+        assert_eq!(
+            ColorMode::from_colorterm(Some("truecolor")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(
+            ColorMode::from_colorterm(Some(" 24BIT ")),
+            ColorMode::TrueColor
+        );
+        assert_eq!(ColorMode::from_colorterm(None), ColorMode::Indexed);
+        assert_eq!(
+            ColorMode::from_colorterm(Some("256color")),
+            ColorMode::Indexed
+        );
+    }
+
+    #[test]
+    fn theme_renders_explicit_rgb_and_indexed_styles() {
+        let app = test_app();
+        let truecolor = app.render_frame_with_mode(80, 24, ColorMode::TrueColor);
+        let indexed = app.render_frame_with_mode(80, 24, ColorMode::Indexed);
+        assert!(truecolor.contains("38;2;"));
+        assert!(truecolor.contains("48;2;"));
+        assert!(!truecolor.contains("38;5;"));
+        assert!(indexed.contains("38;5;"));
+        assert!(indexed.contains("48;5;"));
+        assert!(!indexed.contains("38;2;"));
+        assert!(!truecolor.contains("[2m"));
+        assert!(!truecolor.contains("[7m"));
+        assert!(!indexed.contains("[2m"));
+        assert!(!indexed.contains("[7m"));
+        assert!(truecolor.ends_with("\x1b[0m"));
+        assert!(indexed.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn theme_palette_contrast_is_verified_in_both_color_modes() {
+        let styles = [
+            Style::Base,
+            Style::Muted,
+            Style::Strong,
+            Style::Accent,
+            Style::Logo,
+            Style::Danger,
+            Style::Success,
+            Style::Header,
+            Style::HeaderRule,
+            Style::Footer,
+            Style::Panel,
+            Style::PanelMuted,
+            Style::PanelStrong,
+            Style::PanelAccent,
+            Style::PanelBorder,
+            Style::PanelSelected,
+            Style::PanelSelectedStrong,
+            Style::PanelSelectedAccent,
+        ];
+        let palette_colors = [
+            THEME.background,
+            THEME.surface,
+            THEME.surface_selected,
+            THEME.text,
+            THEME.muted,
+            THEME.title,
+            THEME.accent,
+            THEME.accent_strong,
+            THEME.border,
+            THEME.border_focus,
+            THEME.success,
+            THEME.danger,
+        ];
+        for color in palette_colors {
+            assert!(
+                color.indexed >= 16,
+                "indexed fallback must avoid host colors 0-15"
+            );
+            let distance = rgb_distance(color.rgb, ansi_rgb(color.indexed));
+            assert!(
+                distance <= 20.0,
+                "indexed fallback {distance:.1} is too far from {:?}",
+                color.rgb
+            );
+        }
+        for style in styles {
+            let threshold = if matches!(style, Style::HeaderRule) {
+                3.0
+            } else {
+                4.5
+            };
+            let (foreground, background) = style.colors();
+            for mode in [ColorMode::TrueColor, ColorMode::Indexed] {
+                let ratio = contrast_ratio(
+                    resolved_rgb(foreground.resolve(mode)),
+                    resolved_rgb(background.resolve(mode)),
+                );
+                assert!(
+                    ratio >= threshold,
+                    "{style:?} contrast {ratio:.2} below {threshold:.1} in {mode:?}"
+                );
+                let mut sgr = String::new();
+                style.write_sgr(mode, &mut sgr);
+                assert!(sgr.contains(";38;"), "{style:?} missing foreground: {sgr}");
+                assert!(sgr.contains(";48;"), "{style:?} missing background: {sgr}");
+            }
+        }
+    }
+
+    #[test]
+    fn theme_is_cool_slate_neutral_in_both_color_modes() {
+        for color in [
+            THEME.background,
+            THEME.surface,
+            THEME.surface_selected,
+            THEME.text,
+            THEME.muted,
+            THEME.title,
+            THEME.accent,
+            THEME.accent_strong,
+            THEME.border,
+            THEME.border_focus,
+            THEME.success,
+            THEME.danger,
+        ] {
+            let (red, green, blue) = color.rgb;
+            let high = red.max(green).max(blue);
+            let low = red.min(green).min(blue);
+            assert!(
+                high - low <= 20,
+                "token {color:?} is too saturated for slate neutrality"
+            );
+            assert!(
+                red <= green && green <= blue,
+                "token {color:?} must use a subtle cool slate undertone"
+            );
+            let (red, green, blue) = ansi_rgb(color.indexed);
+            let high = red.max(green).max(blue);
+            let low = red.min(green).min(blue);
+            assert!(
+                high - low <= 20,
+                "indexed fallback {color:?} must stay neutral"
+            );
+        }
+        assert_eq!(THEME.background.rgb, (13, 17, 23));
+        assert_eq!(THEME.surface.rgb, (22, 27, 34));
+        assert_eq!(THEME.text.rgb, (201, 209, 217));
+        assert_eq!(THEME.muted.rgb, (139, 148, 158));
+    }
+
+    #[test]
+    fn theme_is_applied_across_all_screens() {
+        let mut app = test_app();
+        app.session.vault.credentials.push(Credential {
+            service: "github".to_string(),
+            username: "alice".to_string(),
+            password: "SecretPass-123!".to_string(),
+        });
+        app.session.vault.totps.push(TotpEntry {
+            service: "gitlab".to_string(),
+            digits: 6,
+            period: 30,
+            algorithm: totp::Algorithm::Sha1,
+            issuer: Some("gitlab".to_string()),
+            account: Some("alice".to_string()),
+            secret: totp::decode_base32("JBSWY3DPEHPK3PXP").expect("valid TOTP secret"),
+        });
+        app.set_status("Ready", StatusKind::Info);
+        assert_theme_frame(&app, 80, 24);
+        assert_theme_frame(&app, 40, 10);
+
+        app.open_section(Section::Passwords);
+        assert_theme_frame(&app, 80, 24);
+        app.filter = Zeroizing::new("git".to_string());
+        app.filter_editing = true;
+        assert_theme_frame(&app, 80, 24);
+        app.filter.clear();
+        app.filter_editing = false;
+        app.open_detail();
+        assert_theme_frame(&app, 80, 24);
+        app.handle_key(Key::Char('r'));
+        assert_theme_frame(&app, 80, 24);
+
+        app.open_add();
+        assert_theme_frame(&app, 80, 24);
+        app.pending_credential = Some(PendingCredential {
+            service: Zeroizing::new("github".to_string()),
+            username: Zeroizing::new("alice".to_string()),
+        });
+        app.modal = Modal::PasswordChoice;
+        assert_theme_frame(&app, 80, 24);
+        app.modal = Modal::ConfirmDelete {
+            kind: Section::Passwords,
+            service: "github".to_string(),
+        };
+        app.set_status("Delete failed", StatusKind::Error);
+        assert_theme_frame(&app, 80, 24);
+        app.modal = Modal::None;
+
+        app.set_status("Saved", StatusKind::Success);
+        app.open_section(Section::Authenticator);
+        assert_theme_frame(&app, 80, 24);
+        app.open_detail();
+        assert_theme_frame(&app, 80, 24);
+    }
+
+    #[test]
+    fn hub_logo_is_large_centered_monochrome_wordmark_with_fallback() {
+        let app = test_app();
+        assert_eq!(HUB_LOGO_WIDTH, 34);
+        assert_eq!(HUB_LOGO_ROWS.len(), 5);
+        assert!(HUB_LOGO_ROWS
+            .iter()
+            .all(|row| UnicodeWidthStr::width(*row) == HUB_LOGO_WIDTH));
+        let mut canvas = Canvas::new(80, 24, ColorMode::TrueColor);
+        app.draw(&mut canvas);
+        let mut min_col = usize::MAX;
+        let mut max_col = 0;
+        let mut logo_rows = Vec::new();
+        for row in 0..canvas.height {
+            let mut row_has_logo = false;
+            for col in 0..canvas.width {
+                let cell = canvas.cells[row * canvas.width + col];
+                if is_logo_glyph(cell.ch) {
+                    assert_eq!(cell.style, Style::Logo);
+                    assert_eq!(cell.style.colors(), (THEME.text, THEME.background));
+                    row_has_logo = true;
+                    min_col = min_col.min(col);
+                    max_col = max_col.max(col);
+                }
+            }
+            if row_has_logo {
+                logo_rows.push(row);
+            }
+        }
+        assert_eq!(logo_rows.len(), HUB_LOGO_ROWS.len());
+        assert_eq!(min_col, (80 - HUB_LOGO_WIDTH) / 2);
+        assert_eq!(max_col, min_col + HUB_LOGO_WIDTH - 1);
+        assert!(logo_rows[0] >= HUB_LOGO_MIN_PADDING * 2);
+        for row in &logo_rows {
+            for col in min_col..=max_col {
+                assert_eq!(canvas.cells[row * canvas.width + col].style, Style::Logo);
+            }
+        }
+        let rows = canvas_rows(&canvas);
+        let card_row = rows
+            .iter()
+            .position(|row| row.contains("Password Manager"))
+            .expect("password card");
+        assert!(card_row >= logo_rows.last().copied().unwrap_or(0) + 1 + HUB_LOGO_CARD_GAP);
+        for mode in [ColorMode::TrueColor, ColorMode::Indexed] {
+            let rendered = app.render_frame_with_mode(80, 24, mode);
+            let mut sgr = String::new();
+            Style::Logo.write_sgr(mode, &mut sgr);
+            assert!(rendered.contains(&sgr), "{rendered}");
+        }
+
+        let compact = frame_rows(&app, 40, 10);
+        assert!(compact.first().is_some_and(|row| row.contains("possy")));
+        assert!(compact.iter().all(|row| !row.chars().any(is_logo_glyph)));
+        let short = frame_rows(&app, 80, 14);
+        assert!(short.iter().any(|row| row.contains("possy")));
+        assert!(short.iter().all(|row| !row.chars().any(is_logo_glyph)));
+        let threshold = frame_rows(&app, 80, 15);
+        assert!(threshold.iter().any(|row| row.chars().any(is_logo_glyph)));
+        let mut narrow = Canvas::new(HUB_LOGO_MIN_WIDTH - 1, 24, ColorMode::TrueColor);
+        app.draw_hub(&mut narrow);
+        let narrow_rows = canvas_rows(&narrow);
+        assert!(narrow_rows.iter().any(|row| row.contains("possy")));
+        assert!(narrow_rows
+            .iter()
+            .all(|row| !row.chars().any(is_logo_glyph)));
+        let mut wide_enough = Canvas::new(HUB_LOGO_MIN_WIDTH, 24, ColorMode::TrueColor);
+        app.draw_hub(&mut wide_enough);
+        assert!(canvas_rows(&wide_enough)
+            .iter()
+            .any(|row| row.chars().any(is_logo_glyph)));
+    }
+
+    #[test]
+    fn hub_cards_omit_numeric_prefixes_counts_and_empty_state_lines() {
+        let mut app = test_app();
+        for (width, height) in [(40, 10), (55, 24), (80, 24)] {
+            let rows = frame_rows(&app, width, height);
+            for row in &rows {
+                assert!(!row.contains("[1]"), "{row}");
+                assert!(!row.contains("[2]"), "{row}");
+                assert!(!row.contains("empty"), "{row}");
+                assert!(!row.contains("credential"), "{row}");
+                assert!(!row.contains("entries"), "{row}");
+                assert!(!row.contains("entry"), "{row}");
+            }
+            let password_row = rows
+                .iter()
+                .find(|row| row.contains("Password Manager"))
+                .expect("password card");
+            assert!(
+                password_row.contains("▸ Password Manager"),
+                "{password_row}"
+            );
+        }
+        app.session.vault.credentials.push(Credential {
+            service: "github".to_string(),
+            username: "alice".to_string(),
+            password: "SecretPass-123!".to_string(),
+        });
+        app.session.vault.totps.push(TotpEntry {
+            service: "gitlab".to_string(),
+            digits: 6,
+            period: 30,
+            algorithm: totp::Algorithm::Sha1,
+            issuer: None,
+            account: None,
+            secret: vec![1, 2, 3],
+        });
+        let rows = frame_rows(&app, 80, 24);
+        for row in &rows {
+            assert!(!row.contains("github"), "{row}");
+            assert!(!row.contains("gitlab"), "{row}");
+            assert!(!row.contains("alice"), "{row}");
+            assert!(!row.contains("SecretPass-123!"), "{row}");
+            assert!(!row.contains("1 credential"), "{row}");
+            assert!(!row.contains("1 TOTP"), "{row}");
+        }
+    }
+
+    #[test]
+    fn hub_cards_are_side_by_side_when_wide_and_stack_responsively() {
+        let app = test_app();
+        let mut canvas = Canvas::new(80, 24, ColorMode::TrueColor);
+        app.draw(&mut canvas);
+        let markers: Vec<&Cell> = canvas.cells.iter().filter(|cell| cell.ch == '▸').collect();
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].style, Style::PanelSelectedAccent);
+        let bars: Vec<&Cell> = canvas.cells.iter().filter(|cell| cell.ch == '┃').collect();
+        assert_eq!(bars.len(), HUB_CARD_HEIGHT);
+        assert!(bars
+            .iter()
+            .all(|cell| cell.style == Style::PanelSelectedAccent));
+        let top_edges: Vec<&Cell> = canvas.cells.iter().filter(|cell| cell.ch == '▔').collect();
+        let bottom_edges: Vec<&Cell> = canvas.cells.iter().filter(|cell| cell.ch == '▁').collect();
+        assert!(top_edges
+            .iter()
+            .any(|cell| cell.style == Style::PanelSelectedBorder));
+        assert!(top_edges
+            .iter()
+            .any(|cell| cell.style == Style::PanelQuietBorder));
+        assert!(bottom_edges
+            .iter()
+            .any(|cell| cell.style == Style::PanelSelectedBorder));
+        assert!(bottom_edges
+            .iter()
+            .any(|cell| cell.style == Style::PanelQuietBorder));
+        assert!(!canvas
+            .cells
+            .iter()
+            .any(|cell| matches!(cell.ch, '╭' | '╮' | '╰' | '╯' | '│' | '─')));
+        let wide = frame_rows(&app, 80, 24);
+        let wide_card_row = wide
+            .iter()
+            .find(|row| row.contains("Password Manager"))
+            .expect("password card row");
+        assert!(wide_card_row.contains("Authenticator"), "{wide_card_row}");
+        assert!(
+            wide_card_row.contains("▸ Password Manager"),
+            "{wide_card_row}"
+        );
+        assert!(
+            !wide_card_row.contains("▸ Authenticator"),
+            "{wide_card_row}"
+        );
+
+        let boundary = frame_rows(&app, 56, 24);
+        assert!(boundary
+            .iter()
+            .any(|row| { row.contains("Password Manager") && row.contains("Authenticator") }));
+
+        let stacked = frame_rows(&app, 55, 24);
+        assert!(stacked.iter().any(|row| row.chars().any(is_logo_glyph)));
+        let password_row = stacked
+            .iter()
+            .find(|row| row.contains("Password Manager"))
+            .expect("stacked password card");
+        assert!(!password_row.contains("Authenticator"), "{password_row}");
+        let auth_row = stacked
+            .iter()
+            .find(|row| row.contains("Authenticator"))
+            .expect("stacked authenticator card");
+        assert!(!auth_row.contains("Password Manager"), "{auth_row}");
+
+        let compact = frame_rows(&app, 40, 10);
+        assert!(compact.first().is_some_and(|row| row.contains("possy")));
+        let compact_password = compact
+            .iter()
+            .find(|row| row.contains("Password Manager"))
+            .expect("compact password card");
+        assert!(!compact_password.contains("Authenticator"));
+        let compact_auth = compact
+            .iter()
+            .find(|row| row.contains("Authenticator"))
+            .expect("compact authenticator card");
+        assert!(!compact_auth.contains("Password Manager"));
+    }
+
+    #[test]
+    fn hub_navigation_and_hotkeys_follow_card_focus() {
+        let mut app = test_app();
+        assert_eq!(app.view, View::Hub);
+        assert_eq!(app.section, Section::Passwords);
+
+        app.handle_key(Key::Right);
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::Left);
+        assert_eq!(app.section, Section::Passwords);
+        app.handle_key(Key::Char('l'));
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::Char('h'));
+        assert_eq!(app.section, Section::Passwords);
+        app.handle_key(Key::Char('j'));
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::Char('k'));
+        assert_eq!(app.section, Section::Passwords);
+        app.handle_key(Key::Tab);
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::BackTab);
+        assert_eq!(app.section, Section::Passwords);
+
+        app.handle_key(Key::Char('2'));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::Esc);
+        assert_eq!(app.view, View::Hub);
+
+        app.handle_key(Key::Char('1'));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.section, Section::Passwords);
+        app.handle_key(Key::Esc);
+
+        app.handle_key(Key::Char('a'));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.section, Section::Authenticator);
+        app.handle_key(Key::Esc);
+
+        app.handle_key(Key::Char('p'));
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.section, Section::Passwords);
+        app.handle_key(Key::Esc);
+
+        app.handle_key(Key::Right);
+        let focused = frame_rows(&app, 80, 24);
+        let focused_row = focused
+            .iter()
+            .find(|row| row.contains("Authenticator"))
+            .expect("authenticator card");
+        assert!(focused_row.contains("▸ Authenticator"), "{focused_row}");
+        assert!(!focused_row.contains("▸ Password Manager"), "{focused_row}");
+        app.handle_key(Key::Enter);
+        assert_eq!(app.view, View::List);
+        assert_eq!(app.section, Section::Authenticator);
     }
 }
